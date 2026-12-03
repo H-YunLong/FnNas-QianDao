@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,11 +34,12 @@ import (
 //go:embed web/index.html
 var webFS embed.FS
 
-const appVersion = "1.4.0"
+const appVersion = "1.5.0"
 const defaultPort = 18086
 const defaultUpdateSource = "https://github.com/H-YunLong/FnNas-QianDao"
 
 var builtinChangeLog = []map[string]string{
+	{"version": "1.5.0", "date": "2026-12-04", "items": "新增「录制新建」：在自己浏览器里登录一次、点一次签到，把这次请求粘回应用就自动生成任务；任务新增「登录凭证 Cookie」字段，执行前自动带上，不用再手填登录步骤"},
 	{"version": "1.4.0", "date": "2026-12-04", "items": "新增热更新：下载完可直接替换程序文件并自动重启，不经过应用中心；只接受本仓库 Release 的包，替换前会校验应用标识、架构与版本，并用新二进制的 -version 自检，失败自动回滚"},
 	{"version": "1.3.1", "date": "2026-12-04", "items": "修复自动安装提示“找不到 trim-cli”：应用启动时 PATH 很干净，现在会额外在 /usr/trim/bin 等固定目录里查找安装命令，并用绝对路径调用；手动命令也改为绝对路径"},
 	{"version": "1.3.0", "date": "2026-12-04", "items": "应用改为 root 身份运行（package/config/privilege 的 run-as 改为 root，不再创建应用专用用户），因此「立即安装」可直接调用 trim-cli 完成升级；关于页显示当前运行身份"},
@@ -80,6 +82,7 @@ type Task struct {
 	Enabled     bool     `json:"enabled"`
 	Schedule    Schedule `json:"schedule"`
 	Steps       []Step   `json:"steps"`
+	CookieSeed  string   `json:"cookieSeed"` // 登录凭证：每次执行前预置到 Cookie 罐
 	Retry       int      `json:"retry"`
 	NotifyOn    string   `json:"notifyOn"` // always | fail | never
 	LastRun     string   `json:"lastRun"`
@@ -491,6 +494,35 @@ func (s *Store) execTask(t *Task, trigger string) LogEntry {
 	client := &http.Client{Transport: tr, Jar: jar, Timeout: 30 * time.Second}
 	defer tr.CloseIdleConnections()
 
+	// 登录凭证：把录制时抓到的 Cookie 预置进 Cookie 罐，省掉登录步骤
+	seededHosts := map[string]bool{}
+	seedCookies := func(rawURL string) {
+		seed := strings.TrimSpace(t.CookieSeed)
+		if seed == "" {
+			return
+		}
+		u, err := url.Parse(rawURL)
+		if err != nil || u.Host == "" || seededHosts[u.Host] {
+			return
+		}
+		seededHosts[u.Host] = true
+		var cs []*http.Cookie
+		for _, kv := range strings.Split(seed, ";") {
+			kv = strings.TrimSpace(kv)
+			if kv == "" {
+				continue
+			}
+			i := strings.Index(kv, "=")
+			if i <= 0 {
+				continue
+			}
+			cs = append(cs, &http.Cookie{Name: strings.TrimSpace(kv[:i]), Value: strings.TrimSpace(kv[i+1:])})
+		}
+		if len(cs) > 0 {
+			jar.SetCookies(u, cs)
+		}
+	}
+
 	entry := LogEntry{
 		ID:       time.Now().UnixNano(),
 		Time:     start.Format("2006-01-02 15:04:05"),
@@ -518,6 +550,7 @@ func (s *Store) execTask(t *Task, trigger string) LogEntry {
 		if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
 			rawURL = "https://" + rawURL
 		}
+		seedCookies(rawURL)
 		body := substitute(st.Body, vars)
 		var reader io.Reader
 		if body != "" {
@@ -1426,6 +1459,311 @@ func isOfficialSource(src string) bool {
 	return strings.HasPrefix(src, "https://github.com/H-YunLong/FnNas-QianDao/")
 }
 
+// ---------------- 录制导入 ----------------
+
+type recordItem struct {
+	Method  string            `json:"method"`
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers"`
+	Body    string            `json:"body"`
+	Status  int               `json:"status"`
+	Resp    string            `json:"resp"`
+	Ts      int64             `json:"ts"`
+}
+
+type recordPayload struct {
+	PageURL  string       `json:"pageUrl"`
+	Cookie   string       `json:"cookie"`
+	Requests []recordItem `json:"requests"`
+}
+
+// 回放时不能带的浏览器专属头
+func headerBlocked(k string) bool {
+	k = strings.ToLower(strings.TrimSpace(k))
+	switch k {
+	case "host", "content-length", "accept-encoding", "connection", "cookie",
+		"sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user",
+		"priority", "dnt", "te", "upgrade-insecure-requests":
+		return true
+	}
+	return strings.HasPrefix(k, "sec-ch-")
+}
+
+func siteHost(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	h := strings.ToLower(u.Hostname())
+	parts := strings.Split(h, ".")
+	if len(parts) > 2 {
+		return strings.Join(parts[len(parts)-2:], ".")
+	}
+	return h
+}
+
+func staticURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(u.Path)) {
+	case ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".woff", ".woff2", ".ttf", ".mp4", ".mp3", ".map":
+		return true
+	}
+	return false
+}
+
+func loginish(s string) bool {
+	s = strings.ToLower(s)
+	for _, k := range []string{"login", "signin", "sign-in", "passport", "auth", "session", "sso", "oauth", "captcha", "token"} {
+		if strings.Contains(s, k) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkinish(s string) bool {
+	for _, k := range []string{"签到", "sign", "checkin", "check-in", "clockin", "clock-in", "attendance", "qiandao", "daily", "reward", "point"} {
+		if strings.Contains(strings.ToLower(s), k) {
+			return true
+		}
+	}
+	return false
+}
+
+func stepFromRecord(it recordItem, name string) Step {
+	keys := make([]string, 0, len(it.Headers))
+	for k, v := range it.Headers {
+		if v == "" || headerBlocked(k) {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return strings.ToLower(keys[i]) < strings.ToLower(keys[j]) })
+	lines := make([]string, 0, len(keys))
+	for _, k := range keys {
+		lines = append(lines, k+": "+it.Headers[k])
+	}
+	expect := ""
+	if it.Status >= 400 {
+		expect = strconv.Itoa(it.Status)
+	}
+	return Step{
+		Name:         name,
+		Method:       strings.ToUpper(it.Method),
+		URL:          it.URL,
+		Headers:      strings.Join(lines, "\n"),
+		Body:         it.Body,
+		Timeout:      20,
+		ExpectStatus: expect,
+	}
+}
+
+// 从录制到的请求里挑出「登录」和「签到」两次请求
+func buildDraft(p recordPayload) (*Task, string) {
+	host := siteHost(p.PageURL)
+	cands := make([]recordItem, 0, len(p.Requests))
+	for _, it := range p.Requests {
+		if strings.TrimSpace(it.URL) == "" || staticURL(it.URL) {
+			continue
+		}
+		if host != "" && siteHost(it.URL) != host {
+			continue
+		}
+		if it.Method == "" {
+			it.Method = "GET"
+		}
+		cands = append(cands, it)
+	}
+	if len(cands) == 0 {
+		return nil, "没有识别到同站点的请求，请确认录制页和登录页是同一个网站"
+	}
+
+	// 签到请求：含签到关键词、非 GET、状态 2xx、越靠后越加分
+	bestCheck, bestScore := 0, -100
+	for i, it := range cands {
+		txt := it.URL + " " + it.Body
+		s := 0
+		if checkinish(txt) {
+			s += 6
+		}
+		if strings.ToUpper(it.Method) != "GET" {
+			s += 2
+		}
+		if loginish(it.URL) {
+			s -= 5
+		}
+		if it.Status >= 200 && it.Status < 300 {
+			s++
+		}
+		if i == len(cands)-1 {
+			s++
+		}
+		if s > bestScore {
+			bestScore, bestCheck = s, i
+		}
+	}
+
+	// 登录请求：签到之前、URL 像登录接口的最后一个
+	loginIdx := -1
+	for i := 0; i < bestCheck; i++ {
+		if loginish(cands[i].URL) {
+			loginIdx = i
+		}
+	}
+
+	steps := []Step{}
+	note := "已按录制的请求生成任务"
+	if loginIdx >= 0 && loginIdx != bestCheck {
+		steps = append(steps, stepFromRecord(cands[loginIdx], "登录"))
+		note = "已生成「登录 + 签到」两步"
+	} else {
+		note = "只识别到签到请求，登录凭证放在 Cookie 字段里复用"
+	}
+	steps = append(steps, stepFromRecord(cands[bestCheck], "签到"))
+
+	name := host
+	if name == "" {
+		name = "新站点"
+	}
+	t := &Task{
+		Name:       name + " 签到",
+		Site:       host,
+		Enabled:    true,
+		Steps:      steps,
+		CookieSeed: strings.TrimSpace(p.Cookie),
+		Retry:      1,
+		NotifyOn:   "always",
+		Schedule:   Schedule{Mode: "daily", Time: "08:00", Interval: 24, Cron: "0 8 * * *", Jitter: 60},
+	}
+	return t, note
+}
+
+// 解析浏览器「复制为 cURL」留下的命令
+func curlTokens(s string) []string {
+	var out []string
+	var cur strings.Builder
+	have := false
+	var quote rune
+	rs := []rune(s)
+	for i := 0; i < len(rs); i++ {
+		c := rs[i]
+		switch {
+		case quote == 0 && (c == ' ' || c == '\n' || c == '\t' || c == '\r'):
+			if have {
+				out = append(out, cur.String())
+				cur.Reset()
+				have = false
+			}
+		case c == '$' && i+1 < len(rs) && rs[i+1] == '\'' && quote == 0:
+			// $'...' 语法，跳过 $
+		case c == '\'' && quote != '"':
+			if quote == '\'' {
+				quote = 0
+			} else if quote == 0 {
+				quote = '\''
+			}
+			have = true
+		case c == '"' && quote != '\'':
+			if quote == '"' {
+				quote = 0
+			} else if quote == 0 {
+				quote = '"'
+			}
+			have = true
+		case c == '\\' && quote != '\'' && i+1 < len(rs):
+			i++
+			switch rs[i] {
+			case 'n':
+				cur.WriteRune('\n')
+			case 't':
+				cur.WriteRune('\t')
+			case 'r':
+				cur.WriteRune('\r')
+			default:
+				cur.WriteRune(rs[i])
+			}
+			have = true
+		case c == '^' && i+1 < len(rs) && (rs[i+1] == '\n' || rs[i+1] == '\r'):
+			i++
+		default:
+			cur.WriteRune(c)
+			have = true
+		}
+	}
+	if have {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func parseCurl(cmd string) (*recordPayload, error) {
+	toks := curlTokens(strings.TrimSpace(cmd))
+	p := &recordPayload{}
+	item := recordItem{Headers: map[string]string{}}
+	method, rawURL, data := "", "", ""
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
+		next := func() string {
+			if i+1 < len(toks) {
+				i++
+				return toks[i]
+			}
+			return ""
+		}
+		switch t {
+		case "-H", "--header":
+			kv := next()
+			if kv == "" {
+				continue
+			}
+			if j := strings.Index(kv, ":"); j > 0 {
+				k, v := strings.TrimSpace(kv[:j]), strings.TrimSpace(kv[j+1:])
+				if strings.EqualFold(k, "cookie") {
+					p.Cookie = v
+				} else {
+					item.Headers[k] = v
+				}
+			}
+		case "-b", "--cookie":
+			p.Cookie = next()
+		case "-X", "--request":
+			method = strings.ToUpper(next())
+		case "-d", "--data", "--data-raw", "--data-binary", "--data-ascii", "--data-urlencode":
+			data = next()
+		case "--url":
+			rawURL = next()
+		default:
+			if rawURL == "" && (strings.HasPrefix(t, "http://") || strings.HasPrefix(t, "https://")) {
+				rawURL = t
+			}
+		}
+	}
+	if rawURL == "" {
+		return nil, fmt.Errorf("没有识别到 URL，请确认粘贴的是完整 curl 命令")
+	}
+	if method == "" {
+		if data != "" {
+			method = "POST"
+		} else {
+			method = "GET"
+		}
+	}
+	item.Method, item.URL, item.Body, item.Status = method, rawURL, data, 200
+	p.PageURL = rawURL
+	p.Requests = []recordItem{item}
+	return p, nil
+}
+
 func apiHandler(s *Store) http.Handler {
 	mux := http.NewServeMux()
 
@@ -1786,6 +2124,48 @@ func apiHandler(s *Store) http.Handler {
 			os.Exit(0)
 		}()
 		writeJSON(w, 200, map[string]interface{}{"ok": true, "started": true})
+	})
+
+	mux.HandleFunc("/api/record/draft", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			errJSON(w, 405, "method not allowed")
+			return
+		}
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		raw := strings.TrimSpace(string(body))
+		var wrapper struct {
+			Raw string `json:"raw"`
+		}
+		if json.Unmarshal(body, &wrapper) == nil && strings.TrimSpace(wrapper.Raw) != "" {
+			raw = strings.TrimSpace(wrapper.Raw)
+		}
+		if raw == "" {
+			errJSON(w, 400, "没有收到录制内容")
+			return
+		}
+		var p recordPayload
+		if strings.HasPrefix(raw, "{") {
+			if err := json.Unmarshal([]byte(raw), &p); err != nil {
+				errJSON(w, 400, "录制数据解析失败: "+err.Error())
+				return
+			}
+		} else if strings.Contains(strings.ToLower(raw), "curl") || strings.Contains(raw, "-H ") {
+			pp, err := parseCurl(raw)
+			if err != nil {
+				errJSON(w, 400, err.Error())
+				return
+			}
+			p = *pp
+		} else {
+			errJSON(w, 400, "无法识别的内容：请粘贴录制结果，或浏览器里「复制为 cURL」的命令")
+			return
+		}
+		task, note := buildDraft(p)
+		if task == nil {
+			errJSON(w, 422, note)
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "task": task, "note": note})
 	})
 
 	mux.HandleFunc("/api/export", func(w http.ResponseWriter, r *http.Request) {

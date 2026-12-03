@@ -1,5 +1,5 @@
 {
-  "version": "1.4.0",
-  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.4.0/com.yl.signcenter.fpk",
-  "note": "新增热更新：下载完可直接替换程序文件并自动重启，不经过应用中心。只接受本仓库 Release 的包，替换前校验应用标识、架构与版本，并用新二进制自检，失败自动回滚。"
+  "version": "1.5.0",
+  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.5.0/com.yl.signcenter.fpk",
+  "note": "新增「录制新建」：在自己浏览器里登录一次、点一次签到，把这次请求粘回应用就自动生成任务，不用再手填登录接口；任务增加「登录凭证 Cookie」字段，执行前自动带上。"
 }

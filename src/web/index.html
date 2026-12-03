@@ -107,7 +107,8 @@ tr.detail td{background:var(--bg);font-family:ui-monospace,Menlo,Consolas,monosp
   <div class="panel active" id="panel-tasks">
     <div class="between" style="margin-bottom:12px">
       <div class="row">
-        <button class="btn primary" onclick="openEditor()">＋ 新建任务</button>
+        <button class="btn primary" onclick="openRec()">⚡ 录制新建</button>
+        <button class="btn" onclick="openEditor()">＋ 手工新建</button>
         <button class="btn" onclick="runAll()">一键执行全部</button>
       </div>
       <div class="muted" id="taskSummary"></div>
@@ -219,6 +220,87 @@ tr.detail td{background:var(--bg);font-family:ui-monospace,Menlo,Consolas,monosp
   </div>
 </div>
 
+<div class="modal" id="recModal">
+  <div class="sheet">
+    <div class="sheet-h">
+      <div class="name">录制新建 · 登录一次，点一次签到就行</div>
+      <button class="btn sm" onclick="closeRec()">关闭</button>
+    </div>
+    <div class="sheet-b">
+      <div class="muted" style="line-height:1.9">不用自己填接口。<b>第 1 步</b>在你自己的浏览器里打开登录页、正常登录；<b>第 2 步</b>点一次「签到」按钮，脚本会把这次请求记下来，粘贴回来就自动生成任务。</div>
+      <div class="grid" style="margin-top:12px">
+        <div style="flex:2"><label class="fl">登录页网址</label><input id="rec-url" placeholder="https://example.com/login"></div>
+        <div style="max-width:140px"><label class="fl">&nbsp;</label><button class="btn" style="width:100%" onclick="openRecSite()">打开登录页</button></div>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn primary" onclick="copyRecScript()">复制采集脚本</button>
+        <button class="btn" onclick="toggleRecCode()">查看脚本</button>
+      </div>
+      <div id="rec-code-wrap" style="display:none;margin-top:8px">
+        <textarea id="rec-code" readonly style="height:140px;font-size:12px"></textarea>
+      </div>
+      <div class="muted" style="margin-top:10px;line-height:2">
+        1. 点「打开登录页」，按平时的方式登录（验证码、短信都在你自己浏览器里完成）。<br>
+        2. 登录后留在该网站页面，按 F12 打开 Console，粘贴刚复制的脚本并回车。<br>
+        3. 点一次「签到」按钮，页面右下角会出现录制面板，点「复制结果」。<br>
+        4. 把结果粘贴到下面的框，点「生成任务」，剩下的定时和通知按需改。
+      </div>
+      <div style="margin-top:14px">
+        <label class="fl">粘贴录制结果（也支持浏览器「复制为 cURL」的整条命令）</label>
+        <textarea id="rec-raw" placeholder="粘贴 JSON 录制结果，或 curl 'https://...' -H '...' 整条命令"></textarea>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn primary" onclick="makeDraft()">生成任务</button>
+        <span class="muted" id="rec-msg"></span>
+      </div>
+      <div class="muted" style="margin-top:10px;line-height:1.9">签到按钮如果是页面里的小程序组件、或请求带动态签名，录制结果可能回放不了。遇到这种情况就用下方的 cURL 方式，或回到手工新建里微调预期关键字。</div>
+    </div>
+  </div>
+</div>
+
+<script type="text/plain" id="recScriptTpl">
+(function(){
+  if(window.__qdrec){ var e=document.getElementById('__qdrec_ui'); if(e) e.style.display='block'; return; }
+  window.__qdrec=1;
+  var R=[];
+  function abs(u){ try{ return new URL(u, location.href).href }catch(e){ return u } }
+  function grab(h){ var o={}; if(!h) return o; if(h.forEach){ h.forEach(function(v,k){ o[k]=v }) } else { for(var k in h){ if(typeof h[k]==='string') o[k]=h[k] } } return o }
+  function upd(){ var n=document.getElementById('__qdn'); if(n) n.textContent=R.length; }
+  function push(it){ if(it) R.push(it); upd(); }
+  var f=window.fetch;
+  if(f){ window.fetch=function(i,o){
+      var u=(typeof i==='string')?i:((i&&i.url)||'');
+      var m=((o&&o.method)||(i&&i.method)||'GET').toUpperCase();
+      var h=grab(o&&o.headers), b=(o&&typeof o.body==='string')?o.body:'';
+      var p=f.apply(this,arguments);
+      p.then(function(r){ try{ r.clone().text().then(function(t){ push({method:m,url:abs(u),headers:h,body:b,status:r.status,resp:String(t).slice(0,300),ts:Date.now()}) }).catch(function(){}) }catch(e){} }).catch(function(){});
+      return p;
+    };}
+  var op=XMLHttpRequest.prototype.open, se=XMLHttpRequest.prototype.send, sr=XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.open=function(m,u){ this.__q={method:m,url:u,headers:{}}; return op.apply(this,arguments) };
+  XMLHttpRequest.prototype.setRequestHeader=function(k,v){ try{ this.__q.headers[k]=v }catch(e){}; return sr.apply(this,arguments) };
+  XMLHttpRequest.prototype.send=function(b){
+    var x=this;
+    x.addEventListener('loadend', function(){ push({method:(x.__q||{}).method||'GET',url:abs((x.__q||{}).url||''),headers:(x.__q||{}).headers||{},body:(typeof b==='string'?b:''),status:x.status,resp:(x.responseText||'').slice(0,300),ts:Date.now()}) });
+    return se.apply(this,arguments);
+  };
+  var el=document.createElement('div'); el.id='__qdrec_ui';
+  el.style.cssText='position:fixed;right:16px;bottom:16px;z-index:2147483647;background:#151922;color:#e6e8ee;border:1px solid #2a3140;border-radius:10px;padding:10px 12px;font:13px/1.7 -apple-system,system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.45);width:250px';
+  el.innerHTML='<div style="font-weight:600">签到录制中 · 已记 <b id="__qdn">0</b> 条</div><div style="opacity:.7;font-size:12px;margin:4px 0 8px">登录完点一次「签到」，再复制结果</div>';
+  function btn(t,fn,danger){ var b=document.createElement('button'); b.textContent=t; b.style.cssText='margin:2px 6px 2px 0;padding:5px 9px;font-size:12px;border-radius:6px;border:1px solid '+(danger?'#5a2730':'#2f6df6')+';background:'+(danger?'#2a1b1f':'#22304d')+';color:#e6e8ee;cursor:pointer'; b.onclick=fn; return b }
+  function done(txt){ var d=document.getElementById('__qdmsg'); if(!d){ d=document.createElement('div'); d.id='__qdmsg'; d.style.cssText='font-size:12px;color:#8be28b;margin-top:6px'; el.appendChild(d) } d.textContent=txt }
+  function copy(){
+    var txt=JSON.stringify({pageUrl:location.href,cookie:document.cookie,requests:R.slice(-40)});
+    var fb=function(){ var ta=document.createElement('textarea'); ta.value=txt; document.body.appendChild(ta); ta.select(); try{ document.execCommand('copy'); done('已复制 '+R.length+' 条，回到签到中心粘贴'); }catch(e){ done('复制失败，请手动全选复制') } document.body.removeChild(ta) };
+    if(navigator.clipboard&&navigator.clipboard.writeText){ navigator.clipboard.writeText(txt).then(function(){ done('已复制 '+R.length+' 条，回到签到中心粘贴') }, fb) } else { fb() }
+  }
+  el.appendChild(btn('复制结果', copy));
+  el.appendChild(btn('清空', function(){ R=[]; upd() }, true));
+  el.appendChild(btn('收起', function(){ el.style.display='none' }));
+  document.body.appendChild(el);
+})();
+</script>
+
 <div class="modal" id="modal">
   <div class="sheet">
     <div class="sheet-h">
@@ -230,6 +312,10 @@ tr.detail td{background:var(--bg);font-family:ui-monospace,Menlo,Consolas,monosp
       <div class="grid">
         <div><label class="fl">任务名称 *</label><input id="f-name" placeholder="如：某某论坛签到"></div>
         <div><label class="fl">站点备注</label><input id="f-site" placeholder="如：hostloc"></div>
+      </div>
+      <div style="margin-top:12px">
+        <label class="fl">登录凭证 Cookie（可留空；录制结果会自动带上）</label>
+        <textarea id="f-cookieSeed" placeholder="a=1; b=2" style="height:56px;font-size:12px"></textarea>
       </div>
       <div class="grid" style="margin-top:12px">
         <div><label class="fl">定时方式</label>
@@ -408,7 +494,9 @@ function blankStep(){
 }
 function openEditor(id){
   let t;
-  if(id){
+  if(id && typeof id === 'object'){
+    t = id;
+  } else if(id){
     const src = S.tasks.find(x=>x.id===id);
     t = JSON.parse(JSON.stringify(src));
   } else {
@@ -423,6 +511,7 @@ function openEditor(id){
   $('modalTitle').textContent = id ? '编辑任务' : '新建任务';
   $('f-name').value = t.name || '';
   $('f-site').value = t.site || '';
+  $('f-cookieSeed').value = t.cookieSeed || '';
   $('f-mode').value = t.schedule.mode || 'daily';
   $('f-time').value = t.schedule.time || '08:00';
   $('f-interval').value = t.schedule.interval || 24;
@@ -436,6 +525,54 @@ function openEditor(id){
   $('modal').classList.add('show');
 }
 function closeEditor(){ $('modal').classList.remove('show'); editing = null; }
+
+/* ---------- 录制新建 ---------- */
+function openRec(){
+  $('recModal').classList.add('show');
+  $('rec-msg').textContent = '';
+  if(!$('rec-code').value) $('rec-code').value = recScript();
+}
+function closeRec(){ $('recModal').classList.remove('show'); }
+function recScript(){ return ($('recScriptTpl').textContent || '').trim(); }
+function toggleRecCode(){
+  const w = $('rec-code-wrap');
+  w.style.display = w.style.display === 'none' ? 'block' : 'none';
+}
+async function copyText(txt){
+  try{
+    if(navigator.clipboard && navigator.clipboard.writeText){ await navigator.clipboard.writeText(txt); return true; }
+  }catch(e){}
+  const ta = document.createElement('textarea');
+  ta.value = txt; document.body.appendChild(ta); ta.select();
+  let ok = false;
+  try{ ok = document.execCommand('copy'); }catch(e){}
+  document.body.removeChild(ta);
+  return ok;
+}
+function openRecSite(){
+  let u = $('rec-url').value.trim();
+  if(!u){ toast('先填登录页网址'); return; }
+  if(!/^https?:\/\//.test(u)) u = 'https://' + u;
+  window.open(u, '_blank');
+}
+async function copyRecScript(){
+  const ok = await copyText(recScript());
+  toast(ok ? '脚本已复制，去目标网站的控制台粘贴' : '复制失败，点「查看脚本」手动复制');
+}
+async function makeDraft(){
+  const raw = $('rec-raw').value.trim();
+  if(!raw){ toast('请先粘贴录制结果或 cURL'); return; }
+  $('rec-msg').textContent = '解析中…';
+  try{
+    const j = await api('/api/record/draft', {raw});
+    $('rec-msg').textContent = j.note || '已生成';
+    closeRec();
+    openEditor(j.task);
+    toast('已按录制结果生成任务，确认后保存');
+  }catch(e){
+    $('rec-msg').textContent = '失败：' + e.message;
+  }
+}
 function toggleSwitch(el){ el.classList.toggle('on'); }
 function modeChanged(){
   const m = $('f-mode').value;
@@ -529,6 +666,7 @@ async function saveTask(){
   t.name = $('f-name').value.trim();
   if(!t.name){ toast('请填写任务名称'); return; }
   t.site = $('f-site').value.trim();
+  t.cookieSeed = $('f-cookieSeed').value.trim();
   t.schedule = {
     mode: $('f-mode').value,
     time: $('f-time').value.trim() || '08:00',
