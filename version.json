@@ -1,5 +1,5 @@
 {
-  "version": "1.1.0",
-  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.1.0/com.yl.signcenter.fpk",
-  "note": "新增在线检查更新：关于页填写 GitHub 仓库或 version.json 直链，一键比对版本、查看更新说明并跳转下载安装包。"
+  "version": "1.1.1",
+  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.1.1/com.yl.signcenter.fpk",
+  "note": "桌面入口改为窗口模式：在飞牛桌面点「签到中心」直接以应用窗口打开，不再跳转浏览器新标签页。覆盖安装即可升级，任务与配置保留。"
 }

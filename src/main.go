@@ -28,11 +28,12 @@ import (
 //go:embed web/index.html
 var webFS embed.FS
 
-const appVersion = "1.1.0"
+const appVersion = "1.1.1"
 const defaultPort = 18086
 const defaultUpdateSource = "https://github.com/H-YunLong/FnNas-QianDao"
 
 var builtinChangeLog = []map[string]string{
+	{"version": "1.1.1", "date": "2026-12-04", "items": "桌面入口改为窗口模式：在飞牛桌面点「签到中心」直接以应用窗口打开，不再跳转新浏览器标签页"},
 	{"version": "1.1.0", "date": "2026-12-03", "items": "新增在线检查更新：在“关于”页填写更新源（GitHub 仓库或 version.json 直链），一键检查新版本、查看更新说明并跳转下载安装包"},
 	{"version": "1.0.0", "date": "2026-12-03", "items": "首个版本：多步骤签到任务（登录取 Cookie→签到串联）、每天/间隔/Cron 三种定时、随机延迟、失败重试、变量与正则提取、Webhook/Bark/Server酱/钉钉/飞书/Telegram 通知、执行记录与统计、配置导入导出"},
 }
