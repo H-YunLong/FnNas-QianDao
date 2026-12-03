@@ -739,14 +739,25 @@ function pollUpdate(){
     if(job.stage === 'downloaded'){
       box.innerHTML = '<span class="pill ok">已下载到 NAS</span>'
         + '<div class="muted" style="margin-top:6px;word-break:break-all">路径：<code>' + esc(job.path) + '</code></div>'
-        + '<div class="row" style="margin-top:8px"><button class="btn sm primary" onclick="installOnNas()">立即安装</button></div>'
-        + '<div class="muted" style="margin-top:8px">若自动安装失败，可在 SSH 里执行：</div>'
+        + '<div class="row" style="margin-top:8px">'
+        + '<button class="btn sm primary" onclick="installOnNas()">一键安装（推荐）</button>'
+        + (j.hotAllowed ? '<button class="btn sm" onclick="hotUpdateOnNas()">热更新（不重装）</button>' : '')
+        + '</div>'
+        + '<div class="muted" style="margin-top:6px">热更新只替换程序文件、不经过应用中心：应用中心里仍显示旧版本号，稳妥时可再做一次覆盖安装。若自动安装失败，可在 SSH 执行：</div>'
         + '<code style="display:block;margin-top:4px;word-break:break-all">' + esc(j.command || '') + '</code>';
       return;
     }
     if(job.stage === 'installing'){
       box.innerHTML = '<span class="muted">正在安装，请稍候…应用会自动重启</span>';
       pollUpdate(); return;
+    }
+    if(job.stage === 'hotchecking'){
+      box.innerHTML = '<span class="muted">正在校验安装包并替换程序文件…</span>';
+      pollUpdate(); return;
+    }
+    if(job.stage === 'hotdone'){
+      box.innerHTML = '<span class="pill ok">已热更新</span><div class="muted" style="margin-top:6px">程序正在重启，等新版本起来后自动刷新…</div>';
+      waitRestart(job.version); return;
     }
     if(job.stage === 'installed'){
       box.innerHTML = '<span class="pill ok">安装完成</span><div class="muted" style="margin-top:6px">应用正在重启，稍后本页自动刷新…</div>';
@@ -769,6 +780,25 @@ async function installOnNas(){
   try{ await api('/api/update/install', {}); }
   catch(e){ box.innerHTML = '<span class="pill bad">安装请求失败</span> <span class="muted">' + esc(e.message) + '</span>'; return; }
   pollUpdate();
+}
+
+async function hotUpdateOnNas(){
+  const box = $('updateProgress');
+  box.innerHTML = '<span class="muted">正在校验并热更新…</span>';
+  try{ await api('/api/update/hot', {}); }
+  catch(e){ box.innerHTML = '<span class="pill bad">热更新请求失败</span> <span class="muted">' + esc(e.message) + '</span>'; return; }
+  pollUpdate();
+}
+
+async function waitRestart(expect){
+  for(let i = 0; i < 40; i++){
+    await new Promise(r => setTimeout(r, 1500));
+    try{
+      const p = await api('/api/ping');
+      if(!expect || p.version === expect){ location.reload(); return; }
+    }catch(e){}
+  }
+  location.reload();
 }
 async function importCfg(input){
   const f = input.files[0];

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"embed"
@@ -19,6 +22,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,11 +33,12 @@ import (
 //go:embed web/index.html
 var webFS embed.FS
 
-const appVersion = "1.3.1"
+const appVersion = "1.4.0"
 const defaultPort = 18086
 const defaultUpdateSource = "https://github.com/H-YunLong/FnNas-QianDao"
 
 var builtinChangeLog = []map[string]string{
+	{"version": "1.4.0", "date": "2026-12-04", "items": "新增热更新：下载完可直接替换程序文件并自动重启，不经过应用中心；只接受本仓库 Release 的包，替换前会校验应用标识、架构与版本，并用新二进制的 -version 自检，失败自动回滚"},
 	{"version": "1.3.1", "date": "2026-12-04", "items": "修复自动安装提示“找不到 trim-cli”：应用启动时 PATH 很干净，现在会额外在 /usr/trim/bin 等固定目录里查找安装命令，并用绝对路径调用；手动命令也改为绝对路径"},
 	{"version": "1.3.0", "date": "2026-12-04", "items": "应用改为 root 身份运行（package/config/privilege 的 run-as 改为 root，不再创建应用专用用户），因此「立即安装」可直接调用 trim-cli 完成升级；关于页显示当前运行身份"},
 	{"version": "1.2.0", "date": "2026-12-04", "items": "更新包改为下载到 NAS：在“关于”页点“下载到 NAS”，安装包直接落在应用数据目录（显示进度与路径），随后可尝试一键安装，失败时给出 SSH 安装命令"},
@@ -1021,6 +1026,7 @@ type updateJob struct {
 	Total     int64  `json:"total"`
 	Done      int64  `json:"done"`
 	Path      string `json:"path"`
+	Source    string `json:"source"`
 	Message   string `json:"message"`
 	Error     string `json:"error"`
 	UpdatedAt string `json:"updatedAt"`
@@ -1125,6 +1131,7 @@ func downloadUpdate(s *Store, dlURL, version string) {
 		j.Done = done
 		j.Total = total
 		j.Path = dst
+		j.Source = dlURL
 		j.Message = "安装包已下载到 NAS"
 		j.Error = ""
 	})
@@ -1248,6 +1255,175 @@ func tryInstall(fp string) (bool, string) {
 		return false, "系统里找不到 trim-cli / appcenter-cli（已查 /usr/trim/bin 等目录），请在 SSH 里执行页面给出的命令"
 	}
 	return false, strings.Join(outs, "\n\n")
+}
+
+// ---------------- 热更新：直接替换二进制，跳过应用中心重装 ----------------
+
+func updateAppDest() string {
+	if d := os.Getenv("TRIM_APPDEST"); d != "" {
+		return d
+	}
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Dir(exe)
+	}
+	return ""
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func manifestKV(text string) map[string]string {
+	kv := map[string]string{}
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if i := strings.Index(line, "="); i > 0 {
+			kv[strings.TrimSpace(line[:i])] = strings.TrimSpace(line[i+1:])
+		}
+	}
+	return kv
+}
+
+// hotUpdate 校验 fpk 并把当前架构的二进制换到安装目录，返回新版本号。
+func hotUpdate(fp string) (string, error) {
+	f, err := os.Open(fp)
+	if err != nil {
+		return "", fmt.Errorf("打开安装包失败: %v", err)
+	}
+	defer f.Close()
+	gr, err := gzip.NewReader(f)
+	if err != nil {
+		return "", fmt.Errorf("安装包格式不正确: %v", err)
+	}
+	tr := tar.NewReader(gr)
+	var manifestText string
+	var appTgz []byte
+	for {
+		h, herr := tr.Next()
+		if herr == io.EOF {
+			break
+		}
+		if herr != nil {
+			return "", fmt.Errorf("读取安装包失败: %v", herr)
+		}
+		switch h.Name {
+		case "manifest":
+			b, _ := io.ReadAll(tr)
+			manifestText = string(b)
+		case "app.tgz":
+			b, _ := io.ReadAll(tr)
+			appTgz = b
+		}
+	}
+	kv := manifestKV(manifestText)
+	if kv["appname"] != "com.yl.signcenter" {
+		return "", fmt.Errorf("安装包应用标识不匹配（%s），已中止", kv["appname"])
+	}
+	if len(appTgz) == 0 {
+		return "", fmt.Errorf("安装包内缺少 app.tgz")
+	}
+
+	bin := "signcenter-amd64"
+	if runtime.GOARCH == "arm64" {
+		bin = "signcenter-arm64"
+	}
+	ir, err := gzip.NewReader(bytes.NewReader(appTgz))
+	if err != nil {
+		return "", fmt.Errorf("读取 app.tgz 失败: %v", err)
+	}
+	itr := tar.NewReader(ir)
+	var binData []byte
+	for {
+		h, herr := itr.Next()
+		if herr == io.EOF {
+			break
+		}
+		if herr != nil {
+			return "", fmt.Errorf("读取 app.tgz 失败: %v", herr)
+		}
+		if h.Name == bin {
+			b, _ := io.ReadAll(itr)
+			binData = b
+			break
+		}
+	}
+	if len(binData) == 0 {
+		return "", fmt.Errorf("安装包内缺少二进制 %s", bin)
+	}
+
+	dest := updateAppDest()
+	if dest == "" {
+		return "", fmt.Errorf("拿不到应用安装目录")
+	}
+	target := filepath.Join(dest, bin)
+	tmp := target + ".new"
+	if err := os.WriteFile(tmp, binData, 0755); err != nil {
+		return "", fmt.Errorf("写入新版本失败: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	out, verr := exec.CommandContext(ctx, tmp, "-version").CombinedOutput()
+	cancel()
+	if verr != nil {
+		os.Remove(tmp)
+		return "", fmt.Errorf("新版本无法执行: %v %s", verr, strings.TrimSpace(string(out)))
+	}
+	want := "v" + kv["version"]
+	if !strings.Contains(string(out), want) {
+		os.Remove(tmp)
+		return "", fmt.Errorf("新版本自检失败（期望 %s，实际 %s）", want, strings.TrimSpace(string(out)))
+	}
+
+	old := target + ".old"
+	_ = os.Remove(old)
+	if err := os.Rename(target, old); err != nil {
+		os.Remove(tmp)
+		return "", fmt.Errorf("备份旧版本失败: %v", err)
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Rename(old, target)
+		os.Remove(tmp)
+		return "", fmt.Errorf("替换新版本失败，已回滚: %v", err)
+	}
+	return kv["version"], nil
+}
+
+// scheduleSelfRestart 在后台等 1 秒后记录 PID 并 exec 新二进制，旧进程随后退出。
+func scheduleSelfRestart(s *Store) {
+	dest := updateAppDest()
+	bin := "signcenter-amd64"
+	if runtime.GOARCH == "arm64" {
+		bin = "signcenter-arm64"
+	}
+	target := filepath.Join(dest, bin)
+	if !existsExec(target) {
+		return
+	}
+	pkvar := os.Getenv("TRIM_PKGVAR")
+	if pkvar == "" {
+		d := filepath.Dir(s.file)
+		if filepath.Base(d) == "data" {
+			pkvar = filepath.Dir(d)
+		} else {
+			pkvar = d
+		}
+	}
+	pidFile := filepath.Join(pkvar, "app.pid")
+	logFile := filepath.Join(pkvar, "info.log")
+	args := []string{}
+	for _, a := range os.Args[1:] {
+		args = append(args, shellQuote(a))
+	}
+	inner := fmt.Sprintf("i=0; while kill -0 %d 2>/dev/null && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done; echo $$ > %s; exec %s %s >> %s 2>&1",
+		os.Getpid(), shellQuote(pidFile), shellQuote(target), strings.Join(args, " "), shellQuote(logFile))
+	cmd := exec.Command("/bin/sh", "-c", "nohup sh -c "+shellQuote(inner)+" >/dev/null 2>&1 &")
+	_ = cmd.Start()
+}
+
+func isOfficialSource(src string) bool {
+	return strings.HasPrefix(src, "https://github.com/H-YunLong/FnNas-QianDao/")
 }
 
 func apiHandler(s *Store) http.Handler {
@@ -1547,6 +1723,7 @@ func apiHandler(s *Store) http.Handler {
 			resp["installer"] = n
 			resp["installerPath"] = p
 		}
+		resp["hotAllowed"] = isOfficialSource(j.Source)
 		writeJSON(w, 200, resp)
 	})
 
@@ -1573,6 +1750,40 @@ func apiHandler(s *Store) http.Handler {
 			} else {
 				setJob(func(jj *updateJob) { jj.Stage = "manual"; jj.Message = "自动安装未成功，请用下面的命令手动安装"; jj.Error = out })
 			}
+		}()
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "started": true})
+	})
+
+	mux.HandleFunc("/api/update/hot", func(w http.ResponseWriter, r *http.Request) {
+		j := jobSnapshot()
+		if j.Running {
+			errJSON(w, 409, "正在下载，请稍候")
+			return
+		}
+		if j.Path == "" {
+			errJSON(w, 400, "还没有下载安装包，请先点“下载到 NAS”")
+			return
+		}
+		if _, err := os.Stat(j.Path); err != nil {
+			errJSON(w, 400, "安装包不存在，请重新下载")
+			return
+		}
+		if !isOfficialSource(j.Source) {
+			errJSON(w, 400, "热更新只接受本仓库 Release 的安装包，当前来源不受信任")
+			return
+		}
+		setJob(func(jj *updateJob) { jj.Stage = "hotchecking"; jj.Message = "正在校验并替换程序文件…"; jj.Error = "" })
+		go func() {
+			ver, err := hotUpdate(j.Path)
+			if err != nil {
+				setJob(func(jj *updateJob) { jj.Stage = "error"; jj.Error = err.Error(); jj.Message = "热更新失败，程序未改动" })
+				return
+			}
+			setJob(func(jj *updateJob) { jj.Stage = "hotdone"; jj.Message = "已热更新到 v" + ver + "，正在重启"; jj.Error = "" })
+			time.Sleep(300 * time.Millisecond)
+			scheduleSelfRestart(s)
+			time.Sleep(2 * time.Second)
+			os.Exit(0)
 		}()
 		writeJSON(w, 200, map[string]interface{}{"ok": true, "started": true})
 	})
