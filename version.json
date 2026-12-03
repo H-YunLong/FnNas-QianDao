@@ -1,5 +1,5 @@
 {
-  "version": "1.3.0",
-  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.3.0/com.yl.signcenter.fpk",
-  "note": "应用改为 root 身份运行，更新包在 NAS 下载后可直接一键安装（调用 trim-cli）。关于页会显示当前运行身份。覆盖安装即可升级，任务与配置保留。"
+  "version": "1.3.1",
+  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.3.1/com.yl.signcenter.fpk",
+  "note": "修复自动安装提示“找不到 trim-cli”：改为在 /usr/trim/bin 等固定目录查找安装命令并用绝对路径调用；手动安装命令也改为绝对路径。覆盖安装即可升级。"
 }

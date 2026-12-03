@@ -29,11 +29,12 @@ import (
 //go:embed web/index.html
 var webFS embed.FS
 
-const appVersion = "1.3.0"
+const appVersion = "1.3.1"
 const defaultPort = 18086
 const defaultUpdateSource = "https://github.com/H-YunLong/FnNas-QianDao"
 
 var builtinChangeLog = []map[string]string{
+	{"version": "1.3.1", "date": "2026-12-04", "items": "修复自动安装提示“找不到 trim-cli”：应用启动时 PATH 很干净，现在会额外在 /usr/trim/bin 等固定目录里查找安装命令，并用绝对路径调用；手动命令也改为绝对路径"},
 	{"version": "1.3.0", "date": "2026-12-04", "items": "应用改为 root 身份运行（package/config/privilege 的 run-as 改为 root，不再创建应用专用用户），因此「立即安装」可直接调用 trim-cli 完成升级；关于页显示当前运行身份"},
 	{"version": "1.2.0", "date": "2026-12-04", "items": "更新包改为下载到 NAS：在“关于”页点“下载到 NAS”，安装包直接落在应用数据目录（显示进度与路径），随后可尝试一键安装，失败时给出 SSH 安装命令"},
 	{"version": "1.1.1", "date": "2026-12-04", "items": "桌面入口改为窗口模式：在飞牛桌面点「签到中心」直接以应用窗口打开，不再跳转新浏览器标签页"},
@@ -1130,36 +1131,106 @@ func downloadUpdate(s *Store, dlURL, version string) {
 	log.Printf("更新包已下载: %s (%d bytes)", dst, done)
 }
 
+// fnOS 的 trim-cli 通常在 /usr/trim/bin，而应用由 cmd/main 拉起时 PATH 很干净，
+// 所以除了 PATH 之外还要按固定目录找一遍。
+var trimBinDirs = []string{
+	"/usr/trim/bin",
+	"/usr/trim/sbin",
+	"/usr/trim",
+	"/usr/local/bin",
+	"/usr/bin",
+	"/bin",
+	"/usr/sbin",
+	"/sbin",
+}
+
+func existsExec(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
+}
+
+func findInstaller() (string, string) {
+	for _, n := range []string{"trim-cli", "appcenter-cli"} {
+		if p, err := exec.LookPath(n); err == nil {
+			return n, p
+		}
+		for _, d := range trimBinDirs {
+			p := filepath.Join(d, n)
+			if existsExec(p) {
+				return n, p
+			}
+		}
+	}
+	return "", ""
+}
+
 func manualInstallCommand(fp string) string {
-	if p, err := exec.LookPath("trim-cli"); err == nil {
+	n, p := findInstaller()
+	if p == "" {
+		return "PATH=$PATH:/usr/trim/bin trim-cli app install-fpk '" + fp + "' --yes"
+	}
+	if n == "trim-cli" {
 		return "sudo " + p + " app install-fpk '" + fp + "' --yes"
 	}
-	if p, err := exec.LookPath("appcenter-cli"); err == nil {
-		return "sudo " + p + " install-fpk '" + fp + "'"
-	}
-	return "sudo trim-cli app install-fpk '" + fp + "' --yes"
+	return "sudo " + p + " install-fpk '" + fp + "'"
 }
 
 func tryInstall(fp string) (bool, string) {
 	var cands [][]string
-	if p, err := exec.LookPath("trim-cli"); err == nil {
-		cands = append(cands, []string{p, "app", "install-fpk", fp, "--yes"})
-	}
-	if p, err := exec.LookPath("appcenter-cli"); err == nil {
-		cands = append(cands, []string{p, "install-fpk", fp})
-	}
-	if p, err := exec.LookPath("sudo"); err == nil {
-		if t, e := exec.LookPath("trim-cli"); e == nil {
-			cands = append(cands, []string{p, "-n", t, "app", "install-fpk", fp, "--yes"})
+	seen := map[string]bool{}
+	add := func(args ...string) {
+		k := strings.Join(args, "\x00")
+		if seen[k] || args[0] == "" {
+			return
 		}
-		if a, e := exec.LookPath("appcenter-cli"); e == nil {
-			cands = append(cands, []string{p, "-n", a, "install-fpk", fp})
+		seen[k] = true
+		cands = append(cands, args)
+	}
+
+	for _, n := range []string{"trim-cli", "appcenter-cli"} {
+		if p, err := exec.LookPath(n); err == nil {
+			if n == "trim-cli" {
+				add(p, "app", "install-fpk", fp, "--yes")
+				add(p, "app", "install-fpk", fp)
+			} else {
+				add(p, "install-fpk", fp)
+			}
+		}
+		for _, d := range trimBinDirs {
+			p := filepath.Join(d, n)
+			if !existsExec(p) {
+				continue
+			}
+			if n == "trim-cli" {
+				add(p, "app", "install-fpk", fp, "--yes")
+				add(p, "app", "install-fpk", fp)
+			} else {
+				add(p, "install-fpk", fp)
+			}
 		}
 	}
+	// 非 root 时再试 sudo 免密
+	if os.Geteuid() != 0 {
+		if sudo, err := exec.LookPath("sudo"); err == nil {
+			if n, p := findInstaller(); p != "" {
+				if n == "trim-cli" {
+					add(sudo, "-n", p, "app", "install-fpk", fp, "--yes")
+				} else {
+					add(sudo, "-n", p, "install-fpk", fp)
+				}
+			}
+		}
+	}
+	// 最后兜底：走 shell 并临时补 PATH
+	add("/bin/sh", "-c", "PATH=$PATH:/usr/trim/bin:/usr/trim/sbin trim-cli app install-fpk '"+fp+"' --yes")
+
+	envPath := "PATH=" + strings.Join(trimBinDirs, ":") + ":" + os.Getenv("PATH")
 	var outs []string
 	for _, c := range cands {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
-		out, err := exec.CommandContext(ctx, c[0], c[1:]...).CombinedOutput()
+		cmd := exec.CommandContext(ctx, c[0], c[1:]...)
+		cmd.Env = append(os.Environ(), envPath)
+		out, err := cmd.CombinedOutput()
 		cancel()
 		txt := strings.TrimSpace(string(out))
 		if err == nil {
@@ -1174,7 +1245,7 @@ func tryInstall(fp string) (bool, string) {
 		outs = append(outs, strings.Join(c, " ")+"\n"+txt)
 	}
 	if len(outs) == 0 {
-		return false, "系统里找不到 trim-cli / appcenter-cli，无法自动安装"
+		return false, "系统里找不到 trim-cli / appcenter-cli（已查 /usr/trim/bin 等目录），请在 SSH 里执行页面给出的命令"
 	}
 	return false, strings.Join(outs, "\n\n")
 }
@@ -1471,6 +1542,10 @@ func apiHandler(s *Store) http.Handler {
 		resp := map[string]interface{}{"ok": true, "job": j}
 		if j.Path != "" {
 			resp["command"] = manualInstallCommand(j.Path)
+		}
+		if n, p := findInstaller(); p != "" {
+			resp["installer"] = n
+			resp["installerPath"] = p
 		}
 		writeJSON(w, 200, resp)
 	})
