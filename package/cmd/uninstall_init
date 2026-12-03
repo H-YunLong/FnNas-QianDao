@@ -1,0 +1,11 @@
+#!/bin/bash
+
+### 卸载前：先停止服务
+
+APP_ROOT=$(cd "${TRIM_APPDEST}/.." && pwd)
+if [ -x "${APP_ROOT}/cmd/main" ]; then
+    "${APP_ROOT}/cmd/main" stop >/dev/null 2>&1
+fi
+rm -f "${TRIM_PKGVAR}/app.pid"
+
+exit 0

@@ -1,0 +1,11 @@
+#!/bin/bash
+
+### 安装完成后：确保二进制可执行
+
+BIN_DIR="${TRIM_APPDEST}"
+chmod +x "${BIN_DIR}/signcenter-amd64" 2>/dev/null
+chmod +x "${BIN_DIR}/signcenter-arm64" 2>/dev/null
+mkdir -p "${TRIM_PKGVAR}/data" 2>/dev/null
+chmod -R 755 "${TRIM_PKGVAR}" 2>/dev/null
+
+exit 0

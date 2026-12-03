@@ -1,0 +1,127 @@
+#!/bin/bash
+
+PORT=18086
+BIN_DIR="${TRIM_APPDEST}"
+DATA_DIR="${TRIM_PKGVAR}"
+LOG_FILE="${DATA_DIR}/info.log"
+PID_FILE="${DATA_DIR}/app.pid"
+
+mkdir -p "${DATA_DIR}" 2>/dev/null
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}"
+}
+
+pick_bin() {
+    case "$(uname -m)" in
+        x86_64|amd64) echo "${BIN_DIR}/signcenter-amd64" ;;
+        aarch64|arm64) echo "${BIN_DIR}/signcenter-arm64" ;;
+        *) echo "" ;;
+    esac
+}
+
+check_process() {
+    local pid=$1
+    [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null
+}
+
+health_check() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -s -m 2 "http://127.0.0.1:${PORT}/api/ping" >/dev/null 2>&1
+        return $?
+    fi
+    return 0
+}
+
+status() {
+    if [ -f "${PID_FILE}" ]; then
+        pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+        if check_process "${pid}"; then
+            return 0
+        fi
+        rm -f "${PID_FILE}"
+    fi
+    return 1
+}
+
+start_process() {
+    if status; then
+        return 0
+    fi
+    BIN=$(pick_bin)
+    if [ -z "${BIN}" ] || [ ! -f "${BIN}" ]; then
+        log_msg "不支持的 CPU 架构: $(uname -m)"
+        echo "签到中心暂不支持当前 CPU 架构 $(uname -m)" > "${TRIM_TEMP_LOGFILE}"
+        return 1
+    fi
+    chmod +x "${BIN}" 2>/dev/null
+    chmod +x "${BIN_DIR}"/*.sh 2>/dev/null
+    log_msg "启动 ${BIN} 端口 ${PORT}"
+    nohup "${BIN}" -data "${DATA_DIR}/data" -port "${PORT}" >> "${LOG_FILE}" 2>&1 &
+    printf "%s" "$!" > "${PID_FILE}"
+    local count=0
+    while [ $count -lt 20 ]; do
+        sleep 1
+        count=$((count + 1))
+        if ! check_process "$(cat "${PID_FILE}" 2>/dev/null)"; then
+            log_msg "进程已退出"
+            echo "签到中心启动失败，详情见 ${LOG_FILE}" > "${TRIM_TEMP_LOGFILE}"
+            rm -f "${PID_FILE}"
+            return 1
+        fi
+        if health_check; then
+            log_msg "启动成功 (${count}s)"
+            return 0
+        fi
+    done
+    log_msg "启动超时"
+    echo "签到中心启动超时，请查看 ${LOG_FILE}" > "${TRIM_TEMP_LOGFILE}"
+    return 1
+}
+
+stop_process() {
+    log_msg "停止进程"
+    if [ ! -r "${PID_FILE}" ]; then
+        return 0
+    fi
+    pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+    if ! check_process "${pid}"; then
+        rm -f "${PID_FILE}"
+        return 0
+    fi
+    kill -TERM "${pid}" 2>/dev/null
+    local count=0
+    while check_process "${pid}" && [ $count -lt 10 ]; do
+        sleep 1
+        count=$((count + 1))
+    done
+    if check_process "${pid}"; then
+        kill -KILL "${pid}" 2>/dev/null
+        sleep 1
+    fi
+    rm -f "${PID_FILE}"
+    return 0
+}
+
+case $1 in
+start)
+    start_process
+    ;;
+stop)
+    stop_process
+    ;;
+status)
+    if status; then
+        exit 0
+    else
+        exit 3
+    fi
+    ;;
+restart)
+    stop_process
+    start_process
+    ;;
+*)
+    exit 1
+    ;;
+esac

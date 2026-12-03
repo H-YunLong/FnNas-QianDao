@@ -1,0 +1,14 @@
+#!/bin/bash
+
+### 升级完成后：确保二进制可执行，并重启服务加载新版本
+
+BIN_DIR="${TRIM_APPDEST}"
+chmod +x "${BIN_DIR}/signcenter-amd64" 2>/dev/null
+chmod +x "${BIN_DIR}/signcenter-arm64" 2>/dev/null
+
+APP_ROOT=$(cd "${TRIM_APPDEST}/.." && pwd)
+"${APP_ROOT}/cmd/main" stop >/dev/null 2>&1
+sleep 1
+"${APP_ROOT}/cmd/main" start >/dev/null 2>&1
+
+exit 0

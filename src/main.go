@@ -1,0 +1,1378 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"embed"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"math/rand"
+	"net"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+//go:embed web/index.html
+var webFS embed.FS
+
+const appVersion = "1.1.0"
+const defaultPort = 18086
+const defaultUpdateSource = "https://github.com/H-YunLong/FnNas-QianDao"
+
+var builtinChangeLog = []map[string]string{
+	{"version": "1.1.0", "date": "2026-12-03", "items": "新增在线检查更新：在“关于”页填写更新源（GitHub 仓库或 version.json 直链），一键检查新版本、查看更新说明并跳转下载安装包"},
+	{"version": "1.0.0", "date": "2026-12-03", "items": "首个版本：多步骤签到任务（登录取 Cookie→签到串联）、每天/间隔/Cron 三种定时、随机延迟、失败重试、变量与正则提取、Webhook/Bark/Server酱/钉钉/飞书/Telegram 通知、执行记录与统计、配置导入导出"},
+}
+
+// ---------------- 数据结构 ----------------
+
+type Step struct {
+	Name           string `json:"name"`
+	Method         string `json:"method"`
+	URL            string `json:"url"`
+	Headers        string `json:"headers"`
+	Body           string `json:"body"`
+	Timeout        int    `json:"timeout"`
+	ExpectStatus   string `json:"expectStatus"`
+	MustContain    string `json:"mustContain"`
+	MustNotContain string `json:"mustNotContain"`
+	ExtractName    string `json:"extractName"`
+	ExtractRegex   string `json:"extractRegex"`
+	GlobalVar      bool   `json:"globalVar"`
+	CookieVar      string `json:"cookieVar"`
+}
+
+type Schedule struct {
+	Mode     string `json:"mode"` // daily | interval | cron | manual
+	Time     string `json:"time"` // HH:MM
+	Interval int    `json:"interval"` // 小时
+	Cron     string `json:"cron"`
+	Jitter   int    `json:"jitter"` // 随机延迟上限（秒）
+}
+
+type Task struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Site        string   `json:"site"`
+	Enabled     bool     `json:"enabled"`
+	Schedule    Schedule `json:"schedule"`
+	Steps       []Step   `json:"steps"`
+	Retry       int      `json:"retry"`
+	NotifyOn    string   `json:"notifyOn"` // always | fail | never
+	LastRun     string   `json:"lastRun"`
+	LastStatus  string   `json:"lastStatus"` // ok | fail | ""
+	LastMessage string   `json:"lastMessage"`
+	LastCost    int      `json:"lastCost"`
+	NextRun     string   `json:"nextRun"`
+	CreatedAt   string   `json:"createdAt"`
+}
+
+type Channel struct {
+	Type    string `json:"type"` // webhook | bark | serverchan | dingtalk | feishu | telegram
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+	URL     string `json:"url"`
+	Token   string `json:"token"`
+	Chat    string `json:"chat"`
+}
+
+type Settings struct {
+	Channels     []Channel `json:"channels"`
+	LogLimit     int       `json:"logLimit"`
+	UpdateSource string    `json:"updateSource"`
+}
+
+type LogEntry struct {
+	ID       int64  `json:"id"`
+	Time     string `json:"time"`
+	TaskID   string `json:"taskId"`
+	TaskName string `json:"taskName"`
+	OK       bool   `json:"ok"`
+	Trigger  string `json:"trigger"`
+	Cost     int    `json:"cost"`
+	Message  string `json:"message"`
+	Detail   string `json:"detail"`
+}
+
+type State struct {
+	Tasks    []*Task           `json:"tasks"`
+	Vars     map[string]string `json:"vars"`
+	Settings Settings          `json:"settings"`
+	Logs     []LogEntry        `json:"logs"`
+}
+
+type Store struct {
+	mu      sync.Mutex
+	file    string
+	state   State
+	running map[string]bool
+	startAt time.Time
+}
+
+// ---------------- 持久化 ----------------
+
+func newStore(dataDir string) *Store {
+	s := &Store{
+		file:    filepath.Join(dataDir, "config.json"),
+		running: map[string]bool{},
+		startAt: time.Now(),
+	}
+	s.state = State{
+		Tasks: []*Task{},
+		Vars:  map[string]string{},
+		Settings: Settings{
+			Channels:     []Channel{},
+			LogLimit:     500,
+			UpdateSource: defaultUpdateSource,
+		},
+		Logs: []LogEntry{},
+	}
+	if b, err := os.ReadFile(s.file); err == nil {
+		_ = json.Unmarshal(b, &s.state)
+	}
+	if s.state.Vars == nil {
+		s.state.Vars = map[string]string{}
+	}
+	if s.state.Tasks == nil {
+		s.state.Tasks = []*Task{}
+	}
+	if s.state.Logs == nil {
+		s.state.Logs = []LogEntry{}
+	}
+	if s.state.Settings.LogLimit <= 0 {
+		s.state.Settings.LogLimit = 500
+	}
+	if s.state.Settings.UpdateSource == "" {
+		s.state.Settings.UpdateSource = defaultUpdateSource
+	}
+	return s
+}
+
+func (s *Store) save() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saveLocked()
+}
+
+func (s *Store) saveLocked() {
+	b, err := json.MarshalIndent(s.state, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := s.file + ".tmp"
+	if err := os.WriteFile(tmp, b, 0644); err == nil {
+		_ = os.Rename(tmp, s.file)
+	}
+}
+
+// ---------------- 工具函数 ----------------
+
+var varRe = regexp.MustCompile(`\${([A-Za-z0-9_\-\.]+)}`)
+var varRe2 = regexp.MustCompile(`\{\{([A-Za-z0-9_\-\.]+)\}\}`)
+
+func substitute(text string, vars map[string]string) string {
+	if text == "" {
+		return text
+	}
+	rep := func(m string, name string) string {
+		if v, ok := vars[name]; ok {
+			return v
+		}
+		return m
+	}
+	text = varRe.ReplaceAllStringFunc(text, func(m string) string {
+		sub := varRe.FindStringSubmatch(m)
+		return rep(m, sub[1])
+	})
+	text = varRe2.ReplaceAllStringFunc(text, func(m string) string {
+		sub := varRe2.FindStringSubmatch(m)
+		return rep(m, sub[1])
+	})
+	return text
+}
+
+func statusMatch(expect string, code int) bool {
+	expect = strings.TrimSpace(expect)
+	if expect == "" {
+		return code >= 200 && code < 400
+	}
+	lower := strings.ToLower(expect)
+	if strings.HasSuffix(lower, "xx") && len(lower) == 3 {
+		if d, err := strconv.Atoi(lower[:1]); err == nil {
+			return code/100 == d
+		}
+	}
+	for _, p := range strings.Split(expect, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+			}
+		if n, err := strconv.Atoi(p); err == nil && n == code {
+			return true
+		}
+	}
+	return false
+}
+
+func parseHHMM(s string) (int, int, bool) {
+	parts := strings.Split(strings.TrimSpace(s), ":")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	h, err1 := strconv.Atoi(parts[0])
+	m, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+		return 0, 0, false
+	}
+	return h, m, true
+}
+
+// ---------------- Cron ----------------
+
+type cronSpec struct {
+	min, hour, dom, mon, dow []int
+	domAny, dowAny           bool
+}
+
+func parseCronField(expr string, lo, hi int) ([]int, bool, bool) {
+	expr = strings.TrimSpace(expr)
+	if expr == "" {
+		return nil, false, false
+	}
+	anyFlag := expr == "*"
+	var out []int
+	for _, part := range strings.Split(expr, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		step := 1
+		if idx := strings.Index(part, "/"); idx >= 0 {
+			n, err := strconv.Atoi(part[idx+1:])
+			if err != nil || n <= 0 {
+				return nil, false, false
+			}
+			step = n
+			part = part[:idx]
+		}
+		rngLo, rngHi := lo, hi
+		if part != "*" {
+			if idx := strings.Index(part, "-"); idx >= 0 {
+				a, err1 := strconv.Atoi(part[:idx])
+				b, err2 := strconv.Atoi(part[idx+1:])
+				if err1 != nil || err2 != nil {
+					return nil, false, false
+				}
+				rngLo, rngHi = a, b
+			} else {
+				a, err := strconv.Atoi(part)
+				if err != nil {
+					return nil, false, false
+				}
+				rngLo, rngHi = a, a
+			}
+		}
+		if rngLo < lo {
+			rngLo = lo
+		}
+		if rngHi > hi {
+			rngHi = hi
+		}
+		for v := rngLo; v <= rngHi; v += step {
+			out = append(out, v)
+		}
+	}
+	return out, anyFlag, true
+}
+
+func parseCron(spec string) (*cronSpec, bool) {
+	fields := strings.Fields(strings.TrimSpace(spec))
+	if len(fields) != 5 {
+		return nil, false
+	}
+	var c cronSpec
+	var ok bool
+	c.min, _, ok = parseCronField(fields[0], 0, 59)
+	if !ok {
+		return nil, false
+	}
+	c.hour, _, ok = parseCronField(fields[1], 0, 23)
+	if !ok {
+		return nil, false
+	}
+	c.dom, c.domAny, ok = parseCronField(fields[2], 1, 31)
+	if !ok {
+		return nil, false
+	}
+	c.mon, _, ok = parseCronField(fields[3], 1, 12)
+	if !ok {
+		return nil, false
+	}
+	c.dow, c.dowAny, ok = parseCronField(fields[4], 0, 6)
+	if !ok {
+		return nil, false
+	}
+	return &c, true
+}
+
+func containsInt(list []int, v int) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *cronSpec) match(t time.Time) bool {
+	if !containsInt(c.mon, int(t.Month())) {
+		return false
+	}
+	if !containsInt(c.hour, t.Hour()) || !containsInt(c.min, t.Minute()) {
+		return false
+	}
+	domOK := containsInt(c.dom, t.Day())
+	dowOK := containsInt(c.dow, int(t.Weekday()))
+	switch {
+	case c.domAny && c.dowAny:
+		return true
+	case c.domAny:
+		return dowOK
+	case c.dowAny:
+		return domOK
+	default:
+		return domOK || dowOK
+	}
+}
+
+// ---------------- 计划计算 ----------------
+
+func (t *Task) nextRun(now time.Time) time.Time {
+	sch := t.Schedule
+	var base time.Time
+	switch sch.Mode {
+	case "daily":
+		h, m, ok := parseHHMM(sch.Time)
+		if !ok {
+			h, m = 8, 0
+		}
+		base = time.Date(now.Year(), now.Month(), now.Day(), h, m, 0, 0, now.Location())
+		if !base.After(now) {
+			base = base.AddDate(0, 0, 1)
+		}
+	case "interval":
+		hours := sch.Interval
+		if hours <= 0 {
+			hours = 24
+		}
+		if t.LastRun != "" {
+			if lr, err := parseTime(t.LastRun); err == nil {
+				base = lr.Add(time.Duration(hours) * time.Hour)
+				for !base.After(now) {
+					base = base.Add(time.Duration(hours) * time.Hour)
+				}
+			}
+		}
+		if base.IsZero() {
+			base = now.Add(time.Duration(hours) * time.Hour)
+		}
+	case "cron":
+		c, ok := parseCron(sch.Cron)
+		if !ok {
+			return time.Time{}
+		}
+		cur := now.Truncate(time.Minute).Add(time.Minute)
+		for i := 0; i < 366*24*60; i++ {
+			if c.match(cur) {
+				base = cur
+				break
+			}
+			cur = cur.Add(time.Minute)
+		}
+	default:
+		return time.Time{}
+	}
+	if base.IsZero() {
+		return base
+	}
+	if sch.Jitter > 0 {
+		base = base.Add(time.Duration(rand.Intn(sch.Jitter+1)) * time.Second)
+	}
+	return base
+}
+
+func parseTime(s string) (time.Time, error) {
+	if t, err := time.ParseInLocation("2006-01-02 15:04:05", s, time.Local); err == nil {
+		return t, nil
+	}
+	return time.ParseInLocation(time.RFC3339, s, time.Local)
+}
+
+func fmtTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format("2006-01-02 15:04:05")
+}
+
+func scheduleText(t *Task) string {
+	switch t.Schedule.Mode {
+	case "daily":
+		s := "每天 " + t.Schedule.Time
+		if t.Schedule.Jitter > 0 {
+			s += fmt.Sprintf("（随机延迟 0-%ds）", t.Schedule.Jitter)
+		}
+		return s
+	case "interval":
+		return fmt.Sprintf("每 %d 小时", t.Schedule.Interval)
+	case "cron":
+		return "Cron: " + t.Schedule.Cron
+	default:
+		return "仅手动"
+	}
+}
+
+// ---------------- 任务执行 ----------------
+
+func (s *Store) getVarsCopy() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]string, len(s.state.Vars))
+	for k, v := range s.state.Vars {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Store) setVar(name, value string, global bool, local map[string]string) {
+	if name == "" {
+		return
+	}
+	local[name] = value
+	if global {
+		s.mu.Lock()
+		s.state.Vars[name] = value
+		s.mu.Unlock()
+	}
+}
+
+func (s *Store) execTask(t *Task, trigger string) LogEntry {
+	start := time.Now()
+	vars := s.getVarsCopy()
+
+	jar, _ := cookiejar.New(nil)
+	tr := &http.Transport{
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+		DisableKeepAlives: true,
+	}
+	client := &http.Client{Transport: tr, Jar: jar, Timeout: 30 * time.Second}
+	defer tr.CloseIdleConnections()
+
+	entry := LogEntry{
+		ID:       time.Now().UnixNano(),
+		Time:     start.Format("2006-01-02 15:04:05"),
+		TaskID:   t.ID,
+		TaskName: t.Name,
+		Trigger:  trigger,
+		OK:       true,
+	}
+	var details []string
+
+	for i, st := range t.Steps {
+		stepStart := time.Now()
+		method := strings.ToUpper(strings.TrimSpace(st.Method))
+		if method == "" {
+			method = "GET"
+		}
+		rawURL := strings.TrimSpace(substitute(st.URL, vars))
+		if rawURL == "" {
+			entry.OK = false
+			details = append(details, fmt.Sprintf("%d. 未填写 URL，跳过", i+1))
+			entry.Detail = strings.Join(details, "\n")
+			entry.Message = "第" + strconv.Itoa(i+1) + "步未填写 URL"
+			break
+		}
+		if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+			rawURL = "https://" + rawURL
+		}
+		body := substitute(st.Body, vars)
+		var reader io.Reader
+		if body != "" {
+			reader = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, rawURL, reader)
+		if err != nil {
+			entry.OK = false
+			details = append(details, fmt.Sprintf("%d. %s %s → 请求构造失败: %v", i+1, method, rawURL, err))
+			entry.Detail = strings.Join(details, "\n")
+			entry.Message = "第" + strconv.Itoa(i+1) + "步请求构造失败"
+			break
+		}
+		for _, line := range strings.Split(st.Headers, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || !strings.Contains(line, ":") {
+				continue
+			}
+			k := strings.TrimSpace(line[:strings.Index(line, ":")])
+			v := strings.TrimSpace(substitute(line[strings.Index(line, ":")+1:], vars))
+			if k != "" {
+				req.Header.Set(k, v)
+			}
+		}
+		if body != "" && req.Header.Get("Content-Type") == "" {
+			if strings.HasPrefix(strings.TrimSpace(body), "{") || strings.HasPrefix(strings.TrimSpace(body), "[") {
+				req.Header.Set("Content-Type", "application/json")
+			} else {
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			}
+		}
+		timeout := st.Timeout
+		if timeout <= 0 {
+			timeout = 20
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+		resp, err := client.Do(req.WithContext(ctx))
+		if err != nil {
+			cancel()
+			entry.OK = false
+			details = append(details, fmt.Sprintf("%d. %s %s → 网络错误: %v", i+1, method, rawURL, err))
+			entry.Detail = strings.Join(details, "\n")
+			entry.Message = "第" + strconv.Itoa(i+1) + "步网络错误"
+			break
+		}
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		resp.Body.Close()
+		cancel()
+		text := string(respBody)
+		cost := time.Since(stepStart).Milliseconds()
+
+		okStep := statusMatch(st.ExpectStatus, resp.StatusCode)
+		failMsg := ""
+		if !okStep {
+			failMsg = fmt.Sprintf("状态码 %d 不符合", resp.StatusCode)
+		}
+		if okStep && st.MustContain != "" {
+			for _, kw := range strings.Split(st.MustContain, "|") {
+				kw = strings.TrimSpace(substitute(kw, vars))
+				if kw != "" && !strings.Contains(text, kw) {
+					okStep = false
+					failMsg = "响应中缺少关键字: " + kw
+					break
+				}
+			}
+		}
+		if okStep && st.MustNotContain != "" {
+			for _, kw := range strings.Split(st.MustNotContain, "|") {
+				kw = strings.TrimSpace(substitute(kw, vars))
+				if kw != "" && strings.Contains(text, kw) {
+					okStep = false
+					failMsg = "响应中出现异常关键字: " + kw
+					break
+				}
+			}
+		}
+
+		preview := strings.Join(strings.Fields(text), " ")
+		if len(preview) > 160 {
+			preview = preview[:160] + "..."
+		}
+		line := fmt.Sprintf("%d. %s %s → HTTP %d (%dms)", i+1, method, rawURL, resp.StatusCode, cost)
+		if okStep {
+			details = append(details, line+"\n   响应: "+preview)
+		} else {
+			details = append(details, line+" ✗ "+failMsg+"\n   响应: "+preview)
+			entry.OK = false
+			entry.Message = "第" + strconv.Itoa(i+1) + "步失败：" + failMsg
+			break
+		}
+
+		if st.ExtractRegex != "" && st.ExtractName != "" {
+			re, err := regexp.Compile(st.ExtractRegex)
+			if err == nil {
+				m := re.FindStringSubmatch(text)
+				if len(m) > 1 {
+					s.setVar(st.ExtractName, strings.TrimSpace(m[1]), st.GlobalVar, vars)
+					details = append(details, "   已提取变量 "+st.ExtractName)
+				} else if len(m) == 1 {
+					s.setVar(st.ExtractName, strings.TrimSpace(m[0]), st.GlobalVar, vars)
+					details = append(details, "   已提取变量 "+st.ExtractName)
+				} else {
+					details = append(details, "   未匹配到提取规则")
+				}
+			} else {
+				details = append(details, "   提取正则无效: "+err.Error())
+			}
+		}
+		if st.CookieVar != "" {
+			if u, err := url.Parse(rawURL); err == nil {
+				var parts []string
+				for _, c := range jar.Cookies(u) {
+					parts = append(parts, c.Name+"="+c.Value)
+				}
+				if len(parts) > 0 {
+					s.setVar(st.CookieVar, strings.Join(parts, "; "), true, vars)
+					details = append(details, "   已写入 Cookie 变量 "+st.CookieVar)
+				}
+			}
+		}
+	}
+
+	if entry.OK {
+		entry.Message = fmt.Sprintf("%d 个步骤全部成功", len(t.Steps))
+	}
+	entry.Cost = int(time.Since(start).Milliseconds())
+	if entry.Detail == "" {
+		entry.Detail = strings.Join(details, "\n")
+	}
+
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+	s.mu.Lock()
+	t.LastRun = nowStr
+	t.LastCost = entry.Cost
+	t.LastMessage = entry.Message
+	if entry.OK {
+		t.LastStatus = "ok"
+	} else {
+		t.LastStatus = "fail"
+	}
+	s.state.Logs = append([]LogEntry{entry}, s.state.Logs...)
+	limit := s.state.Settings.LogLimit
+	if limit <= 0 {
+		limit = 500
+	}
+	if len(s.state.Logs) > limit {
+		s.state.Logs = s.state.Logs[:limit]
+	}
+	s.saveLocked()
+	s.mu.Unlock()
+	return entry
+}
+
+func (s *Store) runTaskWithRetry(t *Task, trigger string) LogEntry {
+	entry := s.execTask(t, trigger)
+	for i := 0; i < t.Retry && !entry.OK; i++ {
+		time.Sleep(5 * time.Second)
+		entry = s.execTask(t, trigger+"-重试")
+	}
+	s.notifyIfNeeded([]LogEntry{entry})
+	return entry
+}
+
+// ---------------- 通知 ----------------
+
+func (s *Store) notifyIfNeeded(entries []LogEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	s.mu.Lock()
+	taskMap := map[string]*Task{}
+	for _, t := range s.state.Tasks {
+		taskMap[t.ID] = t
+	}
+	channels := append([]Channel{}, s.state.Settings.Channels...)
+	s.mu.Unlock()
+
+	title := "签到中心 " + time.Now().Format("2006-01-02 15:04")
+	var lines []string
+	succ, fail := 0, 0
+	for _, e := range entries {
+		t := taskMap[e.TaskID]
+		if t != nil {
+			switch t.NotifyOn {
+			case "never":
+				continue
+			case "fail":
+				if e.OK {
+					continue
+				}
+			}
+		}
+		if e.OK {
+			succ++
+			lines = append(lines, "✅ "+e.TaskName+" 成功 "+fmtCost(e.Cost))
+		} else {
+			fail++
+			lines = append(lines, "❌ "+e.TaskName+" 失败："+e.Message+" "+fmtCost(e.Cost))
+		}
+	}
+	if len(lines) == 0 {
+		return
+	}
+	content := fmt.Sprintf("%s\n成功 %d / 失败 %d\n%s", time.Now().Format("01-02 15:04"), succ, fail, strings.Join(lines, "\n"))
+
+	for _, ch := range channels {
+		if !ch.Enabled {
+			continue
+		}
+		if err := sendChannel(ch, title, content); err != nil {
+			log.Printf("通知发送失败 [%s]: %v", ch.Name, err)
+		}
+	}
+}
+
+func fmtCost(ms int) string {
+	if ms < 1000 {
+		return fmt.Sprintf("(%dms)", ms)
+	}
+	return fmt.Sprintf("(%.1fs)", float64(ms)/1000)
+}
+
+func sendChannel(ch Channel, title, content string) error {
+	client := &http.Client{Timeout: 15 * time.Second}
+	post := func(u string, payload interface{}) error {
+		b, _ := json.Marshal(payload)
+		resp, err := client.Post(u, "application/json", strings.NewReader(string(b)))
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		return nil
+	}
+	get := func(u string) error {
+		resp, err := client.Get(u)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		return nil
+	}
+	switch ch.Type {
+	case "bark":
+		u := strings.TrimRight(ch.URL, "/")
+		if u == "" {
+			u = "https://api.day.app"
+		}
+		return get(fmt.Sprintf("%s/%s/%s?group=签到中心", u, url.PathEscape(title), url.PathEscape(content)))
+	case "serverchan":
+		token := ch.Token
+		if token == "" {
+			token = strings.TrimPrefix(ch.URL, "https://sctapi.ftqq.com/")
+			token = strings.TrimSuffix(token, ".send")
+		}
+		return get(fmt.Sprintf("https://sctapi.ftqq.com/%s.send?title=%s&desp=%s", token, url.QueryEscape(title), url.QueryEscape(content)))
+	case "dingtalk":
+		return post(ch.URL, map[string]interface{}{
+			"msgtype": "text",
+			"text":    map[string]string{"content": title + "\n" + content},
+		})
+	case "feishu":
+		return post(ch.URL, map[string]interface{}{
+			"msg_type": "text",
+			"content":  map[string]string{"text": title + "\n" + content},
+		})
+	case "telegram":
+		token := ch.Token
+		u := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", token)
+		return post(u, map[string]string{"chat_id": ch.Chat, "text": title + "\n" + content})
+	default:
+		return post(ch.URL, map[string]string{"title": title, "content": content, "text": title + "\n" + content})
+	}
+}
+
+// ---------------- 调度 ----------------
+
+func (s *Store) tick() {
+	now := time.Now()
+	s.mu.Lock()
+	var due []*Task
+	for _, t := range s.state.Tasks {
+		if !t.Enabled || t.Schedule.Mode == "" || t.Schedule.Mode == "manual" {
+			continue
+		}
+		if t.NextRun == "" {
+			t.NextRun = fmtTime(t.nextRun(now))
+			continue
+		}
+		nr, err := parseTime(t.NextRun)
+		if err != nil {
+			t.NextRun = fmtTime(t.nextRun(now))
+			continue
+		}
+		if !now.Before(nr) {
+			due = append(due, t)
+			t.NextRun = fmtTime(t.nextRun(now.Add(time.Minute)))
+		}
+	}
+	s.saveLocked()
+	s.mu.Unlock()
+
+	if len(due) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	var entries []LogEntry
+	var emu sync.Mutex
+	for _, t := range due {
+		s.mu.Lock()
+		if s.running[t.ID] {
+			s.mu.Unlock()
+			continue
+		}
+		s.running[t.ID] = true
+		s.mu.Unlock()
+		wg.Add(1)
+		go func(task *Task) {
+			defer wg.Done()
+			e := s.execTask(task, "定时")
+			for i := 0; i < task.Retry && !e.OK; i++ {
+				time.Sleep(5 * time.Second)
+				e = s.execTask(task, "定时-重试")
+			}
+			emu.Lock()
+			entries = append(entries, e)
+			emu.Unlock()
+			s.mu.Lock()
+			delete(s.running, task.ID)
+			s.mu.Unlock()
+		}(t)
+	}
+	wg.Wait()
+	s.notifyIfNeeded(entries)
+}
+
+func (s *Store) scheduler() {
+	for {
+		next := time.Now().Truncate(15 * time.Second).Add(15 * time.Second)
+		time.Sleep(time.Until(next))
+		s.tick()
+	}
+}
+
+// ---------------- HTTP API ----------------
+
+func writeJSON(w http.ResponseWriter, code int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func errJSON(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]interface{}{"ok": false, "error": msg})
+}
+
+// ---------------- 版本检查 ----------------
+
+func versionParts(v string) []int {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	if i := strings.IndexAny(v, "-+"); i >= 0 {
+		v = v[:i]
+	}
+	out := []int{}
+	for _, p := range strings.Split(v, ".") {
+		n := 0
+		for _, r := range p {
+			if r >= '0' && r <= '9' {
+				n = n*10 + int(r-'0')
+			}
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+func compareVersion(a, b string) int {
+	pa, pb := versionParts(a), versionParts(b)
+	for i := 0; i < 4; i++ {
+		x, y := 0, 0
+		if i < len(pa) {
+			x = pa[i]
+		}
+		if i < len(pb) {
+			y = pb[i]
+		}
+		if x > y {
+			return 1
+		}
+		if x < y {
+			return -1
+		}
+	}
+	return 0
+}
+
+func updateCheckHandler(s *Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		src := strings.TrimSpace(s.state.Settings.UpdateSource)
+		s.mu.Unlock()
+		if src == "" {
+			errJSON(w, 400, "请先填写更新源")
+			return
+		}
+		client := &http.Client{Timeout: 20 * time.Second}
+		lower := strings.ToLower(src)
+		var latest, dlURL, note string
+		switch {
+		case strings.HasSuffix(lower, ".json"):
+			resp, err := client.Get(src)
+			if err != nil {
+				errJSON(w, 502, "读取 version.json 失败: "+err.Error())
+				return
+			}
+			defer resp.Body.Close()
+			var v struct {
+				Version string `json:"version"`
+				URL     string `json:"url"`
+				Note    string `json:"note"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+				errJSON(w, 502, "version.json 格式不正确: "+err.Error())
+				return
+			}
+			latest, dlURL, note = v.Version, v.URL, v.Note
+		case strings.Contains(lower, "github.com"):
+			p := src
+			if i := strings.Index(lower, "github.com/"); i >= 0 {
+				p = src[i+len("github.com/"):]
+			}
+			p = strings.Trim(p, "/")
+			segs := strings.Split(p, "/")
+			if len(segs) < 2 || segs[1] == "" {
+				errJSON(w, 400, "仓库地址格式应为 https://github.com/用户名/仓库名")
+				return
+			}
+			api := "https://api.github.com/repos/" + segs[0] + "/" + segs[1] + "/releases/latest"
+			req, _ := http.NewRequest(http.MethodGet, api, nil)
+			req.Header.Set("User-Agent", "signcenter")
+			req.Header.Set("Accept", "application/vnd.github+json")
+			resp, err := client.Do(req)
+			if err != nil {
+				errJSON(w, 502, "访问 GitHub 失败: "+err.Error())
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != 200 {
+				errJSON(w, 502, fmt.Sprintf("GitHub 返回 HTTP %d（仓库需公开且已有 Release）", resp.StatusCode))
+				return
+			}
+			var rel struct {
+				TagName string `json:"tag_name"`
+				Body    string `json:"body"`
+				Assets  []struct {
+					Name string `json:"name"`
+					URL  string `json:"browser_download_url"`
+				} `json:"assets"`
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+				errJSON(w, 502, "解析 Release 失败: "+err.Error())
+				return
+			}
+			latest = strings.TrimPrefix(rel.TagName, "v")
+			note = rel.Body
+			for _, a := range rel.Assets {
+				if strings.HasSuffix(strings.ToLower(a.Name), ".fpk") {
+					dlURL = a.URL
+					break
+				}
+			}
+			if dlURL == "" && len(rel.Assets) > 0 {
+				dlURL = rel.Assets[0].URL
+			}
+		default:
+			errJSON(w, 400, "更新源格式不认识：请填 GitHub 仓库地址或 version.json 链接")
+			return
+		}
+		if latest == "" {
+			errJSON(w, 502, "更新源未提供版本号")
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{
+			"ok":        true,
+			"current":   appVersion,
+			"latest":    latest,
+			"hasUpdate": compareVersion(appVersion, latest) < 0,
+			"url":       dlURL,
+			"note":      note,
+			"source":    src,
+		})
+	}
+}
+
+func apiHandler(s *Store) http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/api/ping", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "version": appVersion})
+	})
+
+	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		var running []string
+		for k := range s.running {
+			running = append(running, k)
+		}
+		writeJSON(w, 200, map[string]interface{}{
+			"ok":         true,
+			"version":    appVersion,
+			"changelog":  builtinChangeLog,
+			"tasks":      s.state.Tasks,
+			"logs":       s.state.Logs,
+			"vars":       s.state.Vars,
+			"settings":   s.state.Settings,
+			"running":    running,
+			"serverTime": time.Now().Format("2006-01-02 15:04:05"),
+		})
+	})
+
+	mux.HandleFunc("/api/task/save", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			errJSON(w, 405, "method not allowed")
+			return
+		}
+		var t Task
+		if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
+			errJSON(w, 400, "参数解析失败: "+err.Error())
+			return
+		}
+		t.Name = strings.TrimSpace(t.Name)
+		if t.Name == "" {
+			errJSON(w, 400, "任务名称不能为空")
+			return
+		}
+		if len(t.Steps) == 0 {
+			errJSON(w, 400, "至少需要一个签到步骤")
+			return
+		}
+		if t.NotifyOn == "" {
+			t.NotifyOn = "always"
+		}
+		s.mu.Lock()
+		if t.ID == "" {
+			t.ID = fmt.Sprintf("t%d", time.Now().UnixNano())
+			t.CreatedAt = time.Now().Format("2006-01-02 15:04:05")
+			s.state.Tasks = append(s.state.Tasks, &t)
+		} else {
+			found := false
+			for i, old := range s.state.Tasks {
+				if old.ID == t.ID {
+					if t.CreatedAt == "" {
+						t.CreatedAt = old.CreatedAt
+					}
+					s.state.Tasks[i] = &t
+					found = true
+					break
+				}
+			}
+			if !found {
+				s.state.Tasks = append(s.state.Tasks, &t)
+			}
+		}
+		t.NextRun = fmtTime(t.nextRun(time.Now()))
+		s.saveLocked()
+		s.mu.Unlock()
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "task": t})
+	})
+
+	mux.HandleFunc("/api/task/delete", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		s.mu.Lock()
+		for i, t := range s.state.Tasks {
+			if t.ID == req.ID {
+				s.state.Tasks = append(s.state.Tasks[:i], s.state.Tasks[i+1:]...)
+				break
+			}
+		}
+		s.saveLocked()
+		s.mu.Unlock()
+		writeJSON(w, 200, map[string]interface{}{"ok": true})
+	})
+
+	mux.HandleFunc("/api/task/toggle", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID      string `json:"id"`
+			Enabled bool   `json:"enabled"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		s.mu.Lock()
+		for _, t := range s.state.Tasks {
+			if t.ID == req.ID {
+				t.Enabled = req.Enabled
+				if req.Enabled {
+					t.NextRun = fmtTime(t.nextRun(time.Now()))
+				} else {
+					t.NextRun = ""
+				}
+				break
+			}
+		}
+		s.saveLocked()
+		s.mu.Unlock()
+		writeJSON(w, 200, map[string]interface{}{"ok": true})
+	})
+
+	mux.HandleFunc("/api/task/run", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		s.mu.Lock()
+		var task *Task
+		for _, t := range s.state.Tasks {
+			if t.ID == req.ID {
+				task = t
+				break
+			}
+		}
+		if task == nil || s.running[task.ID] {
+			s.mu.Unlock()
+			errJSON(w, 400, "任务不存在或正在执行")
+			return
+		}
+		s.running[task.ID] = true
+		s.mu.Unlock()
+		entry := s.runTaskWithRetry(task, "手动")
+		s.mu.Lock()
+		delete(s.running, task.ID)
+		s.mu.Unlock()
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "entry": entry})
+	})
+
+	mux.HandleFunc("/api/task/runall", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		var tasks []*Task
+		for _, t := range s.state.Tasks {
+			if t.Enabled && !s.running[t.ID] {
+				s.running[t.ID] = true
+				tasks = append(tasks, t)
+			}
+		}
+		s.mu.Unlock()
+		if len(tasks) == 0 {
+			errJSON(w, 400, "没有可执行的已启用任务")
+			return
+		}
+		var wg sync.WaitGroup
+		var entries []LogEntry
+		var emu sync.Mutex
+		for _, t := range tasks {
+			wg.Add(1)
+			go func(task *Task) {
+				defer wg.Done()
+				e := s.execTask(task, "一键执行")
+				emu.Lock()
+				entries = append(entries, e)
+				emu.Unlock()
+				s.mu.Lock()
+				delete(s.running, task.ID)
+				s.mu.Unlock()
+			}(t)
+		}
+		wg.Wait()
+		s.notifyIfNeeded(entries)
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "entries": entries})
+	})
+
+	mux.HandleFunc("/api/logs/clear", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		s.state.Logs = []LogEntry{}
+		s.saveLocked()
+		s.mu.Unlock()
+		writeJSON(w, 200, map[string]interface{}{"ok": true})
+	})
+
+	mux.HandleFunc("/api/vars/save", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Vars map[string]string `json:"vars"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			errJSON(w, 400, "参数解析失败")
+			return
+		}
+		clean := map[string]string{}
+		for k, v := range req.Vars {
+			k = strings.TrimSpace(k)
+			if k != "" {
+				clean[k] = v
+			}
+		}
+		s.mu.Lock()
+		s.state.Vars = clean
+		s.saveLocked()
+		s.mu.Unlock()
+		writeJSON(w, 200, map[string]interface{}{"ok": true})
+	})
+
+	mux.HandleFunc("/api/settings/save", func(w http.ResponseWriter, r *http.Request) {
+		var req Settings
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			errJSON(w, 400, "参数解析失败")
+			return
+		}
+		if req.LogLimit <= 0 {
+			req.LogLimit = 500
+		}
+		if req.LogLimit > 5000 {
+			req.LogLimit = 5000
+		}
+		s.mu.Lock()
+		s.state.Settings = req
+		if len(s.state.Logs) > req.LogLimit {
+			s.state.Logs = s.state.Logs[:req.LogLimit]
+		}
+		s.saveLocked()
+		s.mu.Unlock()
+		writeJSON(w, 200, map[string]interface{}{"ok": true})
+	})
+
+	mux.HandleFunc("/api/notify/test", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		channels := append([]Channel{}, s.state.Settings.Channels...)
+		s.mu.Unlock()
+		var errs []string
+		count := 0
+		for _, ch := range channels {
+			if !ch.Enabled {
+				continue
+			}
+			count++
+			if err := sendChannel(ch, "签到中心 测试消息", "这是一条测试通知，收到即说明渠道配置正确。"); err != nil {
+				errs = append(errs, ch.Name+": "+err.Error())
+			}
+		}
+		if count == 0 {
+			errJSON(w, 400, "没有已启用的通知渠道")
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{"ok": len(errs) == 0, "count": count, "errors": errs})
+	})
+
+	mux.HandleFunc("/api/update/check", updateCheckHandler(s))
+
+	mux.HandleFunc("/api/export", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		b, _ := json.MarshalIndent(s.state, "", "  ")
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Disposition", "attachment; filename=signcenter-backup.json")
+		_, _ = w.Write(b)
+	})
+
+	mux.HandleFunc("/api/import", func(w http.ResponseWriter, r *http.Request) {
+		var st State
+		if err := json.NewDecoder(r.Body).Decode(&st); err != nil {
+			errJSON(w, 400, "备份文件格式不正确")
+			return
+		}
+		s.mu.Lock()
+		s.state.Tasks = st.Tasks
+		if st.Vars != nil {
+			s.state.Vars = st.Vars
+		}
+		if len(st.Settings.Channels) > 0 || st.Settings.LogLimit > 0 {
+			if st.Settings.LogLimit <= 0 {
+				st.Settings.LogLimit = 500
+			}
+			s.state.Settings = st.Settings
+		}
+		if st.Logs != nil {
+			s.state.Logs = st.Logs
+		}
+		for _, t := range s.state.Tasks {
+			t.NextRun = fmtTime(t.nextRun(time.Now()))
+		}
+		s.saveLocked()
+		s.mu.Unlock()
+		writeJSON(w, 200, map[string]interface{}{"ok": true})
+	})
+
+	return mux
+}
+
+// ---------------- main ----------------
+
+func main() {
+	var dataDir string
+	var port int
+	var showVer bool
+	flag.StringVar(&dataDir, "data", "", "数据目录")
+	flag.IntVar(&port, "port", defaultPort, "监听端口")
+	flag.BoolVar(&showVer, "version", false, "显示版本")
+	flag.Parse()
+
+	if showVer {
+		fmt.Println("签到中心 v" + appVersion)
+		return
+	}
+	if dataDir == "" {
+		dataDir = os.Getenv("TRIM_PKGVAR")
+	}
+	if dataDir == "" {
+		dataDir = "data"
+	}
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		log.Fatalf("创建数据目录失败: %v", err)
+	}
+	if port <= 0 {
+		port = defaultPort
+	}
+
+	log.SetFlags(log.LstdFlags)
+	s := newStore(dataDir)
+	go s.scheduler()
+
+	root := http.NewServeMux()
+	root.Handle("/api/", apiHandler(s))
+	root.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" && r.URL.Path != "/index.html" {
+			http.NotFound(w, r)
+			return
+		}
+		b, err := webFS.ReadFile("web/index.html")
+		if err != nil {
+			http.Error(w, "页面加载失败", 500)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(b)
+	})
+
+	addr := fmt.Sprintf(":%d", port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("端口 %d 被占用: %v", port, err)
+	}
+
+	srv := &http.Server{
+		Handler:           root,
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+
+	go func() {
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
+		<-ch
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	log.Printf("签到中心 v%s 启动，端口 %d，数据目录 %s", appVersion, port, dataDir)
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("服务异常退出: %v", err)
+	}
+	_ = srv.Close()
+}

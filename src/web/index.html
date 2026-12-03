@@ -1,0 +1,715 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>签到中心</title>
+<style>
+:root{
+  --bg:#f4f6fa; --card:#ffffff; --text:#1f2430; --muted:#6b7280; --line:#e6e9ef;
+  --accent:#2f6fed; --accent-soft:#eaf0ff; --ok:#16a34a; --ok-soft:#e8f7ee;
+  --bad:#dc2626; --bad-soft:#fdecec; --warn:#b45309; --radius:14px;
+}
+@media (prefers-color-scheme: dark){
+  :root{ --bg:#14161c; --card:#1c1f27; --text:#e8eaef; --muted:#9aa3b2; --line:#2b303b;
+  --accent:#5b8cff; --accent-soft:#1f2b47; --ok:#4ade80; --ok-soft:#15291d; --bad:#f87171; --bad-soft:#2c1717;}
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+a{color:var(--accent)}
+.top{position:sticky;top:0;z-index:20;background:var(--card);border-bottom:1px solid var(--line)}
+.top-in{max-width:1080px;margin:0 auto;padding:14px 20px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.logo{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,#2f6fed,#7c3aed);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:16px}
+.title{font-size:18px;font-weight:700;letter-spacing:.5px}
+.badge{font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:1px 8px}
+.spacer{flex:1}
+.wrap{max-width:1080px;margin:0 auto;padding:18px 20px 60px}
+.tabs{display:flex;gap:6px;margin-bottom:16px;flex-wrap:wrap}
+.tab{padding:8px 16px;border-radius:10px;background:transparent;border:1px solid transparent;color:var(--muted);cursor:pointer;font-size:14px}
+.tab.active{background:var(--accent-soft);color:var(--accent);border-color:transparent;font-weight:600}
+.panel{display:none}
+.panel.active{display:block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;margin-bottom:12px}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.between{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.muted{color:var(--muted);font-size:12.5px}
+.name{font-size:16px;font-weight:650}
+.tag{font-size:12px;background:var(--accent-soft);color:var(--accent);border-radius:6px;padding:1px 7px}
+.pill{font-size:12px;border-radius:999px;padding:1px 9px;border:1px solid var(--line);color:var(--muted)}
+.pill.ok{color:var(--ok);background:var(--ok-soft);border-color:transparent}
+.pill.bad{color:var(--bad);background:var(--bad-soft);border-color:transparent}
+.btn{border:1px solid var(--line);background:var(--card);color:var(--text);padding:7px 13px;border-radius:9px;cursor:pointer;font-size:13px}
+.btn:hover{border-color:var(--accent);color:var(--accent)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary:hover{opacity:.9;color:#fff}
+.btn.danger:hover{color:var(--bad);border-color:var(--bad)}
+.btn.sm{padding:4px 10px;font-size:12px}
+.switch{position:relative;width:42px;height:23px;border-radius:999px;background:#c9ced9;cursor:pointer;flex:none;transition:.2s}
+.switch.on{background:var(--ok)}
+.switch::after{content:"";position:absolute;top:2.5px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:.2s}
+.switch.on::after{left:21px}
+input,select,textarea{font:inherit;color:var(--text);background:var(--card);border:1px solid var(--line);border-radius:9px;padding:8px 10px;width:100%}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent)}
+textarea{resize:vertical;min-height:64px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px}
+label.fl{display:block;font-size:12.5px;color:var(--muted);margin:0 0 5px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
+.empty{text-align:center;color:var(--muted);padding:38px 10px;border:1px dashed var(--line);border-radius:var(--radius)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:500;font-size:12.5px}
+tr.detail td{background:var(--bg);font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;white-space:pre-wrap;word-break:break-all}
+.modal{position:fixed;inset:0;background:rgba(12,16,24,.5);display:none;z-index:50;padding:24px 12px;overflow:auto}
+.modal.show{display:block}
+.sheet{max-width:760px;margin:0 auto;background:var(--card);border-radius:16px;border:1px solid var(--line);overflow:hidden}
+.sheet-h{padding:16px 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}
+.sheet-b{padding:18px 20px}
+.sheet-f{padding:14px 20px;border-top:1px solid var(--line);display:flex;justify-content:flex-end;gap:10px;background:var(--bg)}
+.sub{font-weight:650;margin:20px 0 10px;font-size:14px;display:flex;align-items:center;gap:8px}
+.sub:first-child{margin-top:0}
+.step{border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:10px;background:var(--bg)}
+.step-h{display:flex;align-items:center;gap:8px;margin-bottom:10px}
+.step-h .idx{width:22px;height:22px;border-radius:50%;background:var(--accent);color:#fff;font-size:12px;display:flex;align-items:center;justify-content:center;flex:none}
+.step-h input{flex:1}
+.chk{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--muted);cursor:pointer}
+.chk input{width:auto}
+.toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(10px);background:#111827;color:#fff;padding:9px 16px;border-radius:10px;font-size:13px;opacity:0;pointer-events:none;transition:.25s;z-index:80;max-width:88vw}
+.toast.show{opacity:1;transform:translateX(-50%)}
+.hint{background:var(--accent-soft);border-radius:10px;padding:10px 12px;font-size:12.5px;color:var(--muted);margin-bottom:12px}
+.list-item{border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px}
+.chg{border-left:3px solid var(--accent);padding:2px 0 2px 12px;margin-bottom:14px}
+.flex1{flex:1;min-width:120px}
+@media (max-width:640px){ .top-in{padding:12px 14px} .wrap{padding:14px} .sheet-b{padding:14px} }
+</style>
+</head>
+<body>
+<div class="top">
+  <div class="top-in">
+    <div class="logo">签</div>
+    <div>
+      <div class="title">签到中心</div>
+      <div class="muted" id="serverTime">连接中…</div>
+    </div>
+    <span class="badge" id="verBadge">v-</span>
+    <div class="spacer"></div>
+    <button class="btn sm" onclick="load()">刷新</button>
+  </div>
+</div>
+
+<div class="wrap">
+  <div class="tabs">
+    <button class="tab active" data-tab="tasks">签到任务</button>
+    <button class="tab" data-tab="logs">执行记录</button>
+    <button class="tab" data-tab="vars">变量</button>
+    <button class="tab" data-tab="notify">通知</button>
+    <button class="tab" data-tab="about">关于</button>
+  </div>
+
+  <div class="panel active" id="panel-tasks">
+    <div class="between" style="margin-bottom:12px">
+      <div class="row">
+        <button class="btn primary" onclick="openEditor()">＋ 新建任务</button>
+        <button class="btn" onclick="runAll()">一键执行全部</button>
+      </div>
+      <div class="muted" id="taskSummary"></div>
+    </div>
+    <div id="taskList"></div>
+  </div>
+
+  <div class="panel" id="panel-logs">
+    <div class="between" style="margin-bottom:12px">
+      <div class="row">
+        <button class="btn sm" data-filter="all" onclick="setFilter('all')">全部</button>
+        <button class="btn sm" data-filter="ok" onclick="setFilter('ok')">成功</button>
+        <button class="btn sm" data-filter="fail" onclick="setFilter('fail')">失败</button>
+        <span class="muted" id="logCount"></span>
+      </div>
+      <button class="btn sm danger" onclick="clearLogs()">清空记录</button>
+    </div>
+    <div class="card" style="padding:0;overflow:hidden">
+      <table>
+        <thead><tr><th style="width:150px">时间</th><th style="width:160px">任务</th><th style="width:76px">结果</th><th style="width:80px">耗时</th><th>说明</th></tr></thead>
+        <tbody id="logBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="panel" id="panel-vars">
+    <div class="hint">变量可在任务的 URL、请求头、请求体中用 <b>${名称}</b> 引用，例如 <code>Cookie: ${cookie}</code>。登录步骤提取的 Cookie 会自动写回变量，后续任务可直接复用。</div>
+    <div class="card">
+      <div class="between" style="margin-bottom:12px">
+        <span class="sub" style="margin:0">全局变量</span>
+        <button class="btn sm" onclick="addVarRow()">＋ 添加变量</button>
+      </div>
+      <div id="varRows"></div>
+      <div class="row" style="justify-content:flex-end;margin-top:10px">
+        <button class="btn primary" onclick="saveVars()">保存变量</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" id="panel-notify">
+    <div class="hint">任务执行后按每个任务的“通知策略”推送。支持 Bark、Server酱、钉钉/飞书机器人、Telegram 与自定义 Webhook。</div>
+    <div class="card">
+      <div class="between" style="margin-bottom:12px">
+        <span class="sub" style="margin:0">通知渠道</span>
+        <button class="btn sm" onclick="addChannel()">＋ 添加渠道</button>
+      </div>
+      <div id="channelList"></div>
+    </div>
+    <div class="card">
+      <div class="grid">
+        <div>
+          <label class="fl">执行记录保留条数</label>
+          <input id="logLimit" type="number" min="50" max="5000">
+        </div>
+        <div style="display:flex;align-items:flex-end;gap:10px">
+          <button class="btn" onclick="testNotify()">发送测试</button>
+          <button class="btn primary" onclick="saveSettings()">保存设置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" id="panel-about">
+    <div class="card">
+      <div class="between">
+        <div>
+          <div class="name">签到中心 <span class="badge" id="verBadge2">v-</span></div>
+          <div class="muted" style="margin-top:4px">飞牛 fnOS 应用 · 单文件签到引擎 · 数据保存在应用数据目录</div>
+        </div>
+      </div>
+      <div class="grid" style="margin-top:14px">
+        <div><label class="fl">备份 / 恢复</label>
+          <div class="row">
+            <button class="btn sm" onclick="location.href='/api/export'">导出配置</button>
+            <button class="btn sm" onclick="document.getElementById('impFile').click()">导入配置</button>
+            <input type="file" id="impFile" accept=".json" style="display:none" onchange="importCfg(this)">
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="sub" style="margin-top:0">版本更新</div>
+      <div class="grid">
+        <div style="grid-column:span 2"><label class="fl">更新源（GitHub 仓库地址或 version.json 直链）</label>
+          <input id="updateSource" placeholder="https://github.com/用户名/仓库名">
+        </div>
+        <div style="display:flex;align-items:flex-end;gap:8px">
+          <button class="btn" onclick="saveUpdateSource()">保存</button>
+          <button class="btn primary" onclick="checkUpdate()">检查更新</button>
+        </div>
+      </div>
+      <div id="updateResult" class="muted" style="margin-top:10px">尚未检查。填好更新源后点“检查更新”。</div>
+    </div>
+    <div class="card">
+      <div class="sub" style="margin-top:0">更新记录</div>
+      <div id="changelog"></div>
+    </div>
+    <div class="card">
+      <div class="sub" style="margin-top:0">使用说明</div>
+      <div class="muted" style="line-height:1.9">
+        1. 在任务里按顺序添加步骤：先“登录/取 Cookie”，再“签到”。<br>
+        2. 登录步骤填 <b>提取正则</b>（如 <code>(?:Set-Cookie|set-cookie): (.*?)</code> 或用 Cookie 变量名自动收集），变量名如 <code>cookie</code>，勾选“写入全局变量”。<br>
+        3. 签到步骤的请求头写 <code>Cookie: ${cookie}</code>，成功条件填关键字如“签到成功”。<br>
+        4. 定时支持每天、间隔小时、Cron（5 段），可加随机延迟避免固定时间。<br>
+        5. 先用“运行”逐个调通，再打开启用开关交给定时执行。
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="modal">
+  <div class="sheet">
+    <div class="sheet-h">
+      <div class="name" id="modalTitle">新建任务</div>
+      <button class="btn sm" onclick="closeEditor()">关闭</button>
+    </div>
+    <div class="sheet-b">
+      <div class="sub">基础信息</div>
+      <div class="grid">
+        <div><label class="fl">任务名称 *</label><input id="f-name" placeholder="如：某某论坛签到"></div>
+        <div><label class="fl">站点备注</label><input id="f-site" placeholder="如：hostloc"></div>
+      </div>
+      <div class="grid" style="margin-top:12px">
+        <div><label class="fl">定时方式</label>
+          <select id="f-mode" onchange="modeChanged()">
+            <option value="daily">每天固定时间</option>
+            <option value="interval">每隔 N 小时</option>
+            <option value="cron">Cron 表达式</option>
+            <option value="manual">仅手动</option>
+          </select>
+        </div>
+        <div id="wrap-time"><label class="fl">执行时间（HH:MM）</label><input id="f-time" placeholder="08:30"></div>
+        <div id="wrap-interval" style="display:none"><label class="fl">间隔（小时）</label><input id="f-interval" type="number" min="1" max="168" value="24"></div>
+        <div id="wrap-cron" style="display:none"><label class="fl">Cron（分 时 日 月 周）</label><input id="f-cron" placeholder="0 8 * * *"></div>
+        <div><label class="fl">随机延迟（秒）</label><input id="f-jitter" type="number" min="0" max="600" value="0"></div>
+      </div>
+      <div class="grid" style="margin-top:12px">
+        <div><label class="fl">失败重试次数</label><input id="f-retry" type="number" min="0" max="5" value="0"></div>
+        <div><label class="fl">通知策略</label>
+          <select id="f-notify">
+            <option value="always">每次都通知</option>
+            <option value="fail">仅失败时通知</option>
+            <option value="never">不通知</option>
+          </select>
+        </div>
+        <div><label class="fl">启用</label><div class="switch on" id="f-enabled" onclick="toggleSwitch(this)"></div></div>
+      </div>
+
+      <div class="sub">签到步骤 <span class="muted" style="font-weight:400">按顺序执行，任一步失败即停止</span></div>
+      <div id="steps"></div>
+      <button class="btn sm" onclick="addStep()">＋ 添加步骤</button>
+    </div>
+    <div class="sheet-f">
+      <button class="btn" onclick="closeEditor()">取消</button>
+      <button class="btn primary" onclick="saveTask()">保存任务</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+let S = {tasks:[],logs:[],vars:{},settings:{channels:[],logLimit:500},changelog:[]};
+let editing = null;
+let logFilter = 'all';
+let expanded = {};
+
+function $(id){ return document.getElementById(id); }
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+function toast(msg){
+  const t = $('toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(toast._t); toast._t = setTimeout(()=>t.classList.remove('show'), 2600);
+}
+
+async function api(path, body){
+  const opt = {method: body === undefined ? 'GET' : 'POST', headers:{'Content-Type':'application/json'}};
+  if(body !== undefined) opt.body = JSON.stringify(body);
+  const r = await fetch(path, opt);
+  let j = {};
+  try { j = await r.json(); } catch(e) { throw new Error('响应解析失败 HTTP ' + r.status); }
+  if(!r.ok || j.ok === false){ throw new Error(j.error || ('HTTP ' + r.status)); }
+  return j;
+}
+
+async function load(){
+  try{
+    const j = await api('/api/state');
+    S = j;
+    $('serverTime').textContent = '服务器时间 ' + j.serverTime;
+    $('verBadge').textContent = 'v' + j.version;
+    $('verBadge2').textContent = 'v' + j.version;
+    renderTasks(); renderLogs(); renderVars(); renderChannels(); renderAbout();
+  }catch(e){
+    $('serverTime').textContent = '连接失败';
+    toast('加载失败：' + e.message);
+  }
+}
+
+/* ---------- 标签切换 ---------- */
+document.querySelectorAll('.tab').forEach(b=>{
+  b.onclick = () => {
+    document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));
+    document.querySelectorAll('.panel').forEach(x=>x.classList.remove('active'));
+    b.classList.add('active');
+    $('panel-' + b.dataset.tab).classList.add('active');
+  };
+});
+
+/* ---------- 任务列表 ---------- */
+function statusPill(t){
+  if(t.lastStatus === 'ok') return '<span class="pill ok">上次成功</span>';
+  if(t.lastStatus === 'fail') return '<span class="pill bad">上次失败</span>';
+  return '<span class="pill">未运行</span>';
+}
+function schedText(t){
+  const s = t.schedule || {};
+  if(s.mode === 'daily') return '每天 ' + (s.time||'08:00') + (s.jitter ? '（随机 +0~' + s.jitter + 's）' : '');
+  if(s.mode === 'interval') return '每 ' + (s.interval||24) + ' 小时';
+  if(s.mode === 'cron') return 'Cron ' + (s.cron||'');
+  return '仅手动';
+}
+function renderTasks(){
+  const list = $('taskList');
+  if(!S.tasks.length){
+    list.innerHTML = '<div class="empty">还没有任务。点“新建任务”，先加一步登录、再加一步签到，就能每天自动签到了。</div>';
+    $('taskSummary').textContent = '';
+    return;
+  }
+  let on = 0, ok = 0, fail = 0;
+  list.innerHTML = S.tasks.map(t=>{
+    if(t.enabled) on++;
+    if(t.lastStatus === 'ok') ok++;
+    if(t.lastStatus === 'fail') fail++;
+    return `
+    <div class="card">
+      <div class="between">
+        <div style="min-width:0">
+          <div class="row">
+            <span class="name">${esc(t.name)}</span>
+            ${t.site ? `<span class="tag">${esc(t.site)}</span>` : ''}
+            ${statusPill(t)}
+          </div>
+          <div class="muted" style="margin-top:6px">
+            ${esc(schedText(t))} · ${t.steps.length} 个步骤
+            ${t.enabled && t.nextRun ? ' · 下次 ' + esc(t.nextRun) : ''}
+            ${t.lastRun ? ' · 上次 ' + esc(t.lastRun) : ''}
+          </div>
+          ${t.lastMessage ? `<div class="muted" style="margin-top:4px">${esc(t.lastMessage)}</div>` : ''}
+        </div>
+        <div class="row">
+          <div class="switch ${t.enabled?'on':''}" onclick="toggleTask('${t.id}')" title="启用/停用"></div>
+          <button class="btn sm" onclick="runTask('${t.id}')">运行</button>
+          <button class="btn sm" onclick="openEditor('${t.id}')">编辑</button>
+          <button class="btn sm danger" onclick="delTask('${t.id}','${esc(t.name).replace(/'/g,'')}')">删除</button>
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+  $('taskSummary').textContent = `共 ${S.tasks.length} 个任务，启用 ${on}，成功 ${ok}，失败 ${fail}`;
+}
+
+async function toggleTask(id){
+  const t = S.tasks.find(x=>x.id===id);
+  try{ await api('/api/task/toggle', {id, enabled: !t.enabled}); await load(); }
+  catch(e){ toast('操作失败：' + e.message); }
+}
+async function delTask(id, name){
+  if(!confirm('删除任务“' + name + '”？配置会被移除。')) return;
+  try{ await api('/api/task/delete', {id}); toast('已删除'); await load(); }
+  catch(e){ toast('删除失败：' + e.message); }
+}
+async function runTask(id){
+  const t = S.tasks.find(x=>x.id===id);
+  toast('正在执行 ' + t.name + '…');
+  try{
+    const j = await api('/api/task/run', {id});
+    const e = j.entry;
+    toast((e.ok ? '✅ ' : '❌ ') + t.name + '：' + e.message + ' (' + e.cost + 'ms)');
+    await load();
+  }catch(e){ toast('执行失败：' + e.message); }
+}
+async function runAll(){
+  toast('正在执行全部已启用任务…');
+  try{
+    const j = await api('/api/task/runall', {});
+    const ok = j.entries.filter(e=>e.ok).length;
+    toast(`执行完成：成功 ${ok} / 失败 ${j.entries.length - ok}`);
+    await load();
+  }catch(e){ toast(e.message); }
+}
+
+/* ---------- 编辑器 ---------- */
+function blankStep(){
+  return {name:'', method:'GET', url:'', headers:'', body:'', timeout:20, expectStatus:'', mustContain:'', mustNotContain:'', extractName:'', extractRegex:'', globalVar:false, cookieVar:''};
+}
+function openEditor(id){
+  let t;
+  if(id){
+    const src = S.tasks.find(x=>x.id===id);
+    t = JSON.parse(JSON.stringify(src));
+  } else {
+    t = {id:'', name:'', site:'', enabled:true, retry:0, notifyOn:'always',
+      schedule:{mode:'daily', time:'08:00', interval:24, cron:'0 8 * * *', jitter:0},
+      steps:[blankStep(), blankStep()]};
+    t.steps[0].name = '登录';
+    t.steps[1].name = '签到';
+  }
+  if(!t.steps || !t.steps.length) t.steps = [blankStep()];
+  editing = t;
+  $('modalTitle').textContent = id ? '编辑任务' : '新建任务';
+  $('f-name').value = t.name || '';
+  $('f-site').value = t.site || '';
+  $('f-mode').value = t.schedule.mode || 'daily';
+  $('f-time').value = t.schedule.time || '08:00';
+  $('f-interval').value = t.schedule.interval || 24;
+  $('f-cron').value = t.schedule.cron || '0 8 * * *';
+  $('f-jitter').value = t.schedule.jitter || 0;
+  $('f-retry').value = t.retry || 0;
+  $('f-notify').value = t.notifyOn || 'always';
+  $('f-enabled').className = 'switch' + (t.enabled ? ' on' : '');
+  modeChanged();
+  renderSteps();
+  $('modal').classList.add('show');
+}
+function closeEditor(){ $('modal').classList.remove('show'); editing = null; }
+function toggleSwitch(el){ el.classList.toggle('on'); }
+function modeChanged(){
+  const m = $('f-mode').value;
+  $('wrap-time').style.display = m === 'daily' ? '' : 'none';
+  $('wrap-interval').style.display = m === 'interval' ? '' : 'none';
+  $('wrap-cron').style.display = m === 'cron' ? '' : 'none';
+}
+function stepField(i, field, value){
+  if(!editing) return;
+  editing.steps[i][field] = value;
+}
+function renderSteps(){
+  const box = $('steps');
+  box.innerHTML = editing.steps.map((s,i)=>`
+    <div class="step" data-i="${i}">
+      <div class="step-h">
+        <div class="idx">${i+1}</div>
+        <input class="s-name" placeholder="步骤名称，如 登录 / 签到" value="${esc(s.name)}" oninput="stepField(${i},'name',this.value)">
+        <button class="btn sm" onclick="moveStep(${i},-1)">↑</button>
+        <button class="btn sm" onclick="moveStep(${i},1)">↓</button>
+        <button class="btn sm danger" onclick="removeStep(${i})">删除</button>
+      </div>
+      <div class="grid">
+        <div style="max-width:130px"><label class="fl">方法</label>
+          <select class="s-method" onchange="stepField(${i},'method',this.value)">
+            ${['GET','POST','PUT','DELETE','PATCH'].map(m=>`<option ${s.method===m?'selected':''}>${m}</option>`).join('')}
+          </select>
+        </div>
+        <div style="flex:2"><label class="fl">URL</label>
+          <input class="s-url" placeholder="https://example.com/login" value="${esc(s.url)}" oninput="stepField(${i},'url',this.value)">
+        </div>
+      </div>
+      <div class="grid" style="margin-top:10px">
+        <div><label class="fl">请求头（每行 Key: Value）</label>
+          <textarea class="s-headers" placeholder="Cookie: ${'${cookie}'}&#10;User-Agent: Mozilla/5.0" oninput="stepField(${i},'headers',this.value)">${esc(s.headers)}</textarea>
+        </div>
+      </div>
+      <div class="grid" style="margin-top:10px">
+        <div><label class="fl">请求体</label>
+          <textarea class="s-body" placeholder="username=xxx&password=yyy 或 JSON" oninput="stepField(${i},'body',this.value)">${esc(s.body)}</textarea>
+        </div>
+      </div>
+      <div class="grid" style="margin-top:10px">
+        <div><label class="fl">超时（秒）</label><input class="s-timeout" type="number" min="1" max="120" value="${s.timeout||20}" oninput="stepField(${i},'timeout',+this.value)"></div>
+        <div><label class="fl">期望状态码</label><input class="s-expect" placeholder="留空 = 2xx/3xx，可填 200 或 2xx" value="${esc(s.expectStatus)}" oninput="stepField(${i},'expectStatus',this.value)"></div>
+        <div><label class="fl">响应必须包含（| 分隔）</label><input class="s-contain" placeholder="签到成功" value="${esc(s.mustContain)}" oninput="stepField(${i},'mustContain',this.value)"></div>
+        <div><label class="fl">响应禁止包含（| 分隔）</label><input class="s-notcontain" placeholder="请先登录" value="${esc(s.mustNotContain)}" oninput="stepField(${i},'mustNotContain',this.value)"></div>
+      </div>
+      <div class="grid" style="margin-top:10px">
+        <div><label class="fl">提取变量名</label><input class="s-extractname" placeholder="cookie / token" value="${esc(s.extractName)}" oninput="stepField(${i},'extractName',this.value)"></div>
+        <div><label class="fl">提取正则（取第 1 个分组）</label><input class="s-extractre" placeholder="csrf_token=&quot;(.*?)&quot;" value="${esc(s.extractRegex)}" oninput="stepField(${i},'extractRegex',this.value)"></div>
+        <div><label class="fl">Cookie 变量名（自动收集响应 Cookie）</label><input class="s-cookievar" placeholder="cookie" value="${esc(s.cookieVar)}" oninput="stepField(${i},'cookieVar',this.value)"></div>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label class="chk"><input type="checkbox" class="s-globalvar" ${s.globalVar?'checked':''} onchange="stepField(${i},'globalVar',this.checked)"> 提取结果写入全局变量（跨任务复用）</label>
+      </div>
+    </div>`).join('');
+}
+function addStep(){ collectSteps(); editing.steps.push(blankStep()); renderSteps(); }
+function removeStep(i){ collectSteps(); editing.steps.splice(i,1); if(!editing.steps.length) editing.steps.push(blankStep()); renderSteps(); }
+function moveStep(i, d){
+  collectSteps();
+  const j = i + d;
+  if(j < 0 || j >= editing.steps.length) return;
+  const tmp = editing.steps[i]; editing.steps[i] = editing.steps[j]; editing.steps[j] = tmp;
+  renderSteps();
+}
+function collectSteps(){
+  document.querySelectorAll('#steps .step').forEach((el,i)=>{
+    const g = c => el.querySelector(c);
+    editing.steps[i] = {
+      name: g('.s-name').value,
+      method: g('.s-method').value,
+      url: g('.s-url').value,
+      headers: g('.s-headers').value,
+      body: g('.s-body').value,
+      timeout: +(g('.s-timeout').value || 20),
+      expectStatus: g('.s-expect').value,
+      mustContain: g('.s-contain').value,
+      mustNotContain: g('.s-notcontain').value,
+      extractName: g('.s-extractname').value,
+      extractRegex: g('.s-extractre').value,
+      globalVar: g('.s-globalvar').checked,
+      cookieVar: g('.s-cookievar').value
+    };
+  });
+}
+async function saveTask(){
+  collectSteps();
+  const t = editing;
+  t.name = $('f-name').value.trim();
+  if(!t.name){ toast('请填写任务名称'); return; }
+  t.site = $('f-site').value.trim();
+  t.schedule = {
+    mode: $('f-mode').value,
+    time: $('f-time').value.trim() || '08:00',
+    interval: +($('f-interval').value || 24),
+    cron: $('f-cron').value.trim(),
+    jitter: +($('f-jitter').value || 0)
+  };
+  t.retry = +($('f-retry').value || 0);
+  t.notifyOn = $('f-notify').value;
+  t.enabled = $('f-enabled').classList.contains('on');
+  const steps = t.steps.filter(s=>s.url && s.url.trim());
+  if(!steps.length){ toast('至少填一个带 URL 的步骤'); return; }
+  t.steps = steps;
+  try{
+    await api('/api/task/save', t);
+    toast('已保存');
+    closeEditor();
+    await load();
+  }catch(e){ toast('保存失败：' + e.message); }
+}
+
+/* ---------- 记录 ---------- */
+function setFilter(f){
+  logFilter = f;
+  document.querySelectorAll('[data-filter]').forEach(b=>b.classList.toggle('primary', b.dataset.filter===f));
+  renderLogs();
+}
+function renderLogs(){
+  document.querySelectorAll('[data-filter]').forEach(b=>{
+    b.classList.toggle('primary', b.dataset.filter===logFilter);
+  });
+  const rows = (S.logs||[]).filter(l=> logFilter==='all' || (logFilter==='ok' && l.ok) || (logFilter==='fail' && !l.ok));
+  $('logCount').textContent = '共 ' + rows.length + ' 条';
+  if(!rows.length){ $('logBody').innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:26px">暂无记录</td></tr>'; return; }
+  $('logBody').innerHTML = rows.map(l=>{
+    const open = !!expanded[l.id];
+    return `<tr onclick="toggleDetail(${l.id})" style="cursor:pointer">
+      <td>${esc(l.time)}</td>
+      <td>${esc(l.taskName)}</td>
+      <td>${l.ok ? '<span class="pill ok">成功</span>' : '<span class="pill bad">失败</span>'}</td>
+      <td>${l.cost}ms</td>
+      <td>${esc(l.message)} <span class="muted">${esc(l.trigger||'')} ›</span></td>
+    </tr>` + (open ? `<tr class="detail"><td colspan="5">${esc(l.detail||'')}</td></tr>` : '');
+  }).join('');
+}
+function toggleDetail(id){ expanded[id] = !expanded[id]; renderLogs(); }
+async function clearLogs(){
+  if(!confirm('清空全部执行记录？')) return;
+  try{ await api('/api/logs/clear', {}); toast('已清空'); await load(); }catch(e){ toast(e.message); }
+}
+
+/* ---------- 变量 ---------- */
+function renderVars(){
+  const box = $('varRows');
+  const keys = Object.keys(S.vars||{});
+  if(!keys.length){ box.innerHTML = '<div class="muted">暂无变量。可添加 cookie 等，供任务引用。</div>'; return; }
+  box.innerHTML = keys.map(k=>`
+    <div class="row" style="margin-bottom:8px">
+      <input style="max-width:220px" value="${esc(k)}" data-k="${esc(k)}" class="v-key" placeholder="变量名">
+      <input class="v-val" value="${esc(S.vars[k])}" placeholder="变量值">
+      <button class="btn sm danger" onclick="delVarRow(this)">删除</button>
+    </div>`).join('');
+}
+function addVarRow(){
+  const box = $('varRows');
+  const div = document.createElement('div');
+  div.className = 'row'; div.style.marginBottom = '8px';
+  div.innerHTML = '<input style="max-width:220px" class="v-key" placeholder="变量名"><input class="v-val" placeholder="变量值"><button class="btn sm danger" onclick="delVarRow(this)">删除</button>';
+  box.appendChild(div);
+}
+function delVarRow(btn){ btn.parentElement.remove(); }
+async function saveVars(){
+  const vars = {};
+  document.querySelectorAll('#varRows .row').forEach(r=>{
+    const k = r.querySelector('.v-key').value.trim();
+    const v = r.querySelector('.v-val').value;
+    if(k) vars[k] = v;
+  });
+  try{ await api('/api/vars/save', {vars}); toast('变量已保存'); await load(); }catch(e){ toast(e.message); }
+}
+
+/* ---------- 通知 ---------- */
+const CH_TYPES = [
+  ['bark','Bark（iOS）'], ['serverchan','Server 酱'], ['dingtalk','钉钉机器人'],
+  ['feishu','飞书机器人'], ['telegram','Telegram'], ['webhook','自定义 Webhook']
+];
+function renderChannels(){
+  const box = $('channelList');
+  const chs = (S.settings && S.settings.channels) || [];
+  $('logLimit').value = (S.settings && S.settings.logLimit) || 500;
+  if(!chs.length){ box.innerHTML = '<div class="muted">还没有渠道。添加后点“发送测试”验证。</div>'; return; }
+  box.innerHTML = chs.map((c,i)=>`
+    <div class="list-item">
+      <div class="row" style="margin-bottom:8px">
+        <div class="switch ${c.enabled?'on':''}" onclick="toggleChannel(${i},this)"></div>
+        <select style="max-width:190px" onchange="channelType(${i},this.value)">
+          ${CH_TYPES.map(([v,n])=>`<option value="${v}" ${c.type===v?'selected':''}>${n}</option>`).join('')}
+        </select>
+        <input style="max-width:220px" value="${esc(c.name)}" placeholder="渠道备注" oninput="channelSet(${i},'name',this.value)">
+        <div class="spacer"></div>
+        <button class="btn sm danger" onclick="delChannel(${i})">删除</button>
+      </div>
+      <div class="grid">
+        <div style="grid-column:span 2"><label class="fl">${c.type==='bark'?'Bark 服务地址（默认 https://api.day.app）':(c.type==='serverchan'?'Server酱地址（留空则用 Token）':'机器人 / Webhook 地址')}</label>
+          <input value="${esc(c.url)}" oninput="channelSet(${i},'url',this.value)">
+        </div>
+        ${c.type==='telegram' ? `
+        <div><label class="fl">Bot Token</label><input value="${esc(c.token)}" oninput="channelSet(${i},'token',this.value)"></div>
+        <div><label class="fl">Chat ID</label><input value="${esc(c.chat)}" oninput="channelSet(${i},'chat',this.value)"></div>` : ''}
+        ${c.type==='serverchan' ? `<div><label class="fl">SendKey</label><input value="${esc(c.token)}" oninput="channelSet(${i},'token',this.value)"></div>` : ''}
+      </div>
+    </div>`).join('');
+}
+function addChannel(){
+  S.settings.channels.push({type:'bark', name:'Bark', enabled:true, url:'', token:'', chat:''});
+  renderChannels();
+}
+function toggleChannel(i, el){ S.settings.channels[i].enabled = el.classList.toggle('on'); }
+function channelType(i, v){ S.settings.channels[i].type = v; renderChannels(); }
+function channelSet(i, k, v){ S.settings.channels[i][k] = v; }
+function delChannel(i){ S.settings.channels.splice(i,1); renderChannels(); }
+async function saveSettings(){
+  S.settings.logLimit = +($('logLimit').value || 500);
+  try{ await api('/api/settings/save', S.settings); toast('设置已保存'); await load(); }catch(e){ toast(e.message); }
+}
+async function testNotify(){
+  await saveSettings();
+  try{
+    const j = await api('/api/notify/test', {});
+    toast(j.errors && j.errors.length ? '部分失败：' + j.errors.join('；') : '测试消息已发送（' + j.count + ' 个渠道）');
+  }catch(e){ toast('发送失败：' + e.message); }
+}
+
+/* ---------- 关于 ---------- */
+function renderAbout(){
+  const list = S.changelog || [];
+  $('changelog').innerHTML = list.map(c=>`
+    <div class="chg">
+      <div class="row"><b>v${esc(c.version)}</b><span class="muted">${esc(c.date)}</span></div>
+      <div class="muted" style="margin-top:2px">${esc(c.items)}</div>
+    </div>`).join('') || '<div class="muted">暂无</div>';
+  const us = (S.settings && S.settings.updateSource) || '';
+  if(!$('updateSource').value) $('updateSource').value = us;
+}
+
+async function saveUpdateSource(){
+  S.settings.updateSource = $('updateSource').value.trim();
+  try{ await api('/api/settings/save', S.settings); toast('更新源已保存'); await load(); }
+  catch(e){ toast('保存失败：' + e.message); }
+}
+
+async function checkUpdate(){
+  const box = $('updateResult');
+  box.innerHTML = '<span class="muted">检查中…</span>';
+  try{
+    const j = await api('/api/update/check');
+    if(j.hasUpdate){
+      box.innerHTML = '<span class="pill bad">发现新版本 v' + esc(j.latest) + '</span> <span class="muted">当前 v' + esc(j.current) + '</span>'
+        + (j.url ? ' <a class="btn sm" style="text-decoration:none" href="' + esc(j.url) + '" target="_blank" rel="noreferrer">下载新版本</a>' : '')
+        + (j.note ? '<div class="muted" style="margin-top:8px;white-space:pre-wrap">' + esc(j.note) + '</div>' : '');
+    } else {
+      box.innerHTML = '<span class="pill ok">已是最新版本 v' + esc(j.current) + '</span>';
+    }
+  }catch(e){
+    box.innerHTML = '<span class="pill bad">检查失败</span> <span class="muted">' + esc(e.message) + '</span>';
+  }
+}
+async function importCfg(input){
+  const f = input.files[0];
+  if(!f) return;
+  try{
+    const text = await f.text();
+    const obj = JSON.parse(text);
+    await api('/api/import', obj);
+    toast('配置已导入');
+    input.value = '';
+    await load();
+  }catch(e){ toast('导入失败：' + e.message); input.value=''; }
+}
+
+$('modal').addEventListener('click', e=>{ if(e.target.id === 'modal') closeEditor(); });
+load();
+setInterval(()=>{ if(!editing) load(); }, 30000);
+</script>
+</body>
+</html>

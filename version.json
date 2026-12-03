@@ -1,0 +1,5 @@
+{
+  "version": "1.1.0",
+  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.1.0/com.yl.signcenter.fpk",
+  "note": "新增在线检查更新：关于页填写 GitHub 仓库或 version.json 直链，一键比对版本、查看更新说明并跳转下载安装包。"
+}

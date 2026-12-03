@@ -1,0 +1,14 @@
+# 构建产物
+dist/
+*.fpk
+*.fpk.tmp
+package/app/signcenter-amd64
+package/app/signcenter-arm64
+
+# 图标原始素材
+assets/icon-src.png
+
+# 临时文件
+*.log
+.DS_Store
+Thumbs.db
