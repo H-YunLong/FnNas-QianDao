@@ -15,6 +15,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
@@ -28,11 +29,12 @@ import (
 //go:embed web/index.html
 var webFS embed.FS
 
-const appVersion = "1.1.1"
+const appVersion = "1.2.0"
 const defaultPort = 18086
 const defaultUpdateSource = "https://github.com/H-YunLong/FnNas-QianDao"
 
 var builtinChangeLog = []map[string]string{
+	{"version": "1.2.0", "date": "2026-12-04", "items": "更新包改为下载到 NAS：在“关于”页点“下载到 NAS”，安装包直接落在应用数据目录（显示进度与路径），随后可尝试一键安装，失败时给出 SSH 安装命令"},
 	{"version": "1.1.1", "date": "2026-12-04", "items": "桌面入口改为窗口模式：在飞牛桌面点「签到中心」直接以应用窗口打开，不再跳转新浏览器标签页"},
 	{"version": "1.1.0", "date": "2026-12-03", "items": "新增在线检查更新：在“关于”页填写更新源（GitHub 仓库或 version.json 直链），一键检查新版本、查看更新说明并跳转下载安装包"},
 	{"version": "1.0.0", "date": "2026-12-03", "items": "首个版本：多步骤签到任务（登录取 Cookie→签到串联）、每天/间隔/Cron 三种定时、随机延迟、失败重试、变量与正则提取、Webhook/Bark/Server酱/钉钉/飞书/Telegram 通知、执行记录与统计、配置导入导出"},
@@ -1008,6 +1010,174 @@ func updateCheckHandler(s *Store) http.HandlerFunc {
 	}
 }
 
+// ---------------- 应用内更新：下载到 NAS、尝试安装 ----------------
+
+type updateJob struct {
+	Running   bool   `json:"running"`
+	Stage     string `json:"stage"`
+	Version   string `json:"version"`
+	Total     int64  `json:"total"`
+	Done      int64  `json:"done"`
+	Path      string `json:"path"`
+	Message   string `json:"message"`
+	Error     string `json:"error"`
+	UpdatedAt string `json:"updatedAt"`
+}
+
+var (
+	updLock sync.Mutex
+	updJob  = updateJob{Stage: "idle", Message: "尚未下载"}
+)
+
+func setJob(fn func(*updateJob)) {
+	updLock.Lock()
+	fn(&updJob)
+	updJob.UpdatedAt = time.Now().Format("15:04:05")
+	updLock.Unlock()
+}
+
+func jobSnapshot() updateJob {
+	updLock.Lock()
+	defer updLock.Unlock()
+	return updJob
+}
+
+func downloadUpdate(s *Store, dlURL, version string) {
+	dir := filepath.Join(filepath.Dir(s.file), "update")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Error = "创建下载目录失败: " + err.Error() })
+		return
+	}
+	name := "com.yl.signcenter.fpk"
+	if version != "" {
+		name = "com.yl.signcenter-" + strings.ReplaceAll(version, "/", "_") + ".fpk"
+	}
+	dst := filepath.Join(dir, name)
+	tmp := dst + ".part"
+
+	client := &http.Client{Timeout: 15 * time.Minute}
+	req, err := http.NewRequest(http.MethodGet, dlURL, nil)
+	if err != nil {
+		setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Error = "下载地址无效: " + err.Error() })
+		return
+	}
+	req.Header.Set("User-Agent", "signcenter")
+	resp, err := client.Do(req)
+	if err != nil {
+		setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Error = "连接下载地址失败: " + err.Error() })
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Error = fmt.Sprintf("下载失败，HTTP %d", resp.StatusCode) })
+		return
+	}
+	f, err := os.Create(tmp)
+	if err != nil {
+		setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Error = "写入文件失败: " + err.Error() })
+		return
+	}
+	total := resp.ContentLength
+	setJob(func(j *updateJob) { j.Total = total; j.Done = 0 })
+	buf := make([]byte, 128*1024)
+	var done int64
+	last := time.Now()
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				f.Close()
+				os.Remove(tmp)
+				setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Error = "写入文件失败: " + werr.Error() })
+				return
+			}
+			done += int64(n)
+			if time.Since(last) > 300*time.Millisecond {
+				last = time.Now()
+				setJob(func(j *updateJob) { j.Done = done })
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			f.Close()
+			os.Remove(tmp)
+			setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Done = done; j.Error = "下载中断: " + rerr.Error() })
+			return
+		}
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Error = "保存文件失败: " + err.Error() })
+		return
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		os.Remove(tmp)
+		setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Error = "重命名失败: " + err.Error() })
+		return
+	}
+	setJob(func(j *updateJob) {
+		j.Running = false
+		j.Stage = "downloaded"
+		j.Done = done
+		j.Total = total
+		j.Path = dst
+		j.Message = "安装包已下载到 NAS"
+		j.Error = ""
+	})
+	log.Printf("更新包已下载: %s (%d bytes)", dst, done)
+}
+
+func manualInstallCommand(fp string) string {
+	if p, err := exec.LookPath("trim-cli"); err == nil {
+		return "sudo " + p + " app install-fpk '" + fp + "' --yes"
+	}
+	if p, err := exec.LookPath("appcenter-cli"); err == nil {
+		return "sudo " + p + " install-fpk '" + fp + "'"
+	}
+	return "sudo trim-cli app install-fpk '" + fp + "' --yes"
+}
+
+func tryInstall(fp string) (bool, string) {
+	var cands [][]string
+	if p, err := exec.LookPath("trim-cli"); err == nil {
+		cands = append(cands, []string{p, "app", "install-fpk", fp, "--yes"})
+	}
+	if p, err := exec.LookPath("appcenter-cli"); err == nil {
+		cands = append(cands, []string{p, "install-fpk", fp})
+	}
+	if p, err := exec.LookPath("sudo"); err == nil {
+		if t, e := exec.LookPath("trim-cli"); e == nil {
+			cands = append(cands, []string{p, "-n", t, "app", "install-fpk", fp, "--yes"})
+		}
+		if a, e := exec.LookPath("appcenter-cli"); e == nil {
+			cands = append(cands, []string{p, "-n", a, "install-fpk", fp})
+		}
+	}
+	var outs []string
+	for _, c := range cands {
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+		out, err := exec.CommandContext(ctx, c[0], c[1:]...).CombinedOutput()
+		cancel()
+		txt := strings.TrimSpace(string(out))
+		if err == nil {
+			if txt == "" {
+				txt = "安装命令执行成功"
+			}
+			return true, txt
+		}
+		if txt == "" {
+			txt = err.Error()
+		}
+		outs = append(outs, strings.Join(c, " ")+"\n"+txt)
+	}
+	if len(outs) == 0 {
+		return false, "系统里找不到 trim-cli / appcenter-cli，无法自动安装"
+	}
+	return false, strings.Join(outs, "\n\n")
+}
+
 func apiHandler(s *Store) http.Handler {
 	mux := http.NewServeMux()
 
@@ -1261,6 +1431,74 @@ func apiHandler(s *Store) http.Handler {
 	})
 
 	mux.HandleFunc("/api/update/check", updateCheckHandler(s))
+
+	mux.HandleFunc("/api/update/download", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			URL     string `json:"url"`
+			Version string `json:"version"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			errJSON(w, 400, "参数解析失败")
+			return
+		}
+		u := strings.TrimSpace(req.URL)
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			errJSON(w, 400, "下载地址无效，请先点“检查更新”")
+			return
+		}
+		if jobSnapshot().Running {
+			errJSON(w, 409, "已有下载任务在进行，请稍候")
+			return
+		}
+		setJob(func(j *updateJob) {
+			j.Running = true
+			j.Stage = "downloading"
+			j.Version = req.Version
+			j.Done = 0
+			j.Total = 0
+			j.Path = ""
+			j.Error = ""
+			j.Message = "正在下载到 NAS"
+		})
+		go downloadUpdate(s, u, req.Version)
+		writeJSON(w, 200, map[string]interface{}{"ok": true})
+	})
+
+	mux.HandleFunc("/api/update/status", func(w http.ResponseWriter, r *http.Request) {
+		j := jobSnapshot()
+		resp := map[string]interface{}{"ok": true, "job": j}
+		if j.Path != "" {
+			resp["command"] = manualInstallCommand(j.Path)
+		}
+		writeJSON(w, 200, resp)
+	})
+
+	mux.HandleFunc("/api/update/install", func(w http.ResponseWriter, r *http.Request) {
+		j := jobSnapshot()
+		if j.Running {
+			errJSON(w, 409, "正在下载，请稍候")
+			return
+		}
+		if j.Path == "" {
+			errJSON(w, 400, "还没有下载安装包，请先点“下载到 NAS”")
+			return
+		}
+		if _, err := os.Stat(j.Path); err != nil {
+			errJSON(w, 400, "安装包不存在，请重新下载")
+			return
+		}
+		setJob(func(jj *updateJob) { jj.Stage = "installing"; jj.Message = "正在调用应用中心安装…"; jj.Error = "" })
+		fp := j.Path
+		go func() {
+			ok, out := tryInstall(fp)
+			if ok {
+				setJob(func(jj *updateJob) { jj.Stage = "installed"; jj.Message = "安装命令执行成功，应用正在重启"; jj.Error = out })
+			} else {
+				setJob(func(jj *updateJob) { jj.Stage = "manual"; jj.Message = "自动安装未成功，请用下面的命令手动安装"; jj.Error = out })
+			}
+		}()
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "started": true})
+	})
 
 	mux.HandleFunc("/api/export", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
