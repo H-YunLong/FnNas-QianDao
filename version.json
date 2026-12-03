@@ -1,5 +1,5 @@
 {
-  "version": "1.2.0",
-  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.2.0/com.yl.signcenter.fpk",
-  "note": "更新包改为下载到 NAS：关于页点「下载到 NAS」，安装包直接落在 NAS 的应用数据目录（显示进度与路径），随后可一键安装，失败时给出 SSH 命令。覆盖安装即可升级，任务与配置保留。"
+  "version": "1.3.0",
+  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.3.0/com.yl.signcenter.fpk",
+  "note": "应用改为 root 身份运行，更新包在 NAS 下载后可直接一键安装（调用 trim-cli）。关于页会显示当前运行身份。覆盖安装即可升级，任务与配置保留。"
 }

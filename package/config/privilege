@@ -1,7 +1,5 @@
 {
     "defaults": {
-        "run-as": "package"
-    },
-    "username": "com.yl.signcenter",
-    "groupname": "com.yl.signcenter"
+        "run-as": "root"
+    }
 }

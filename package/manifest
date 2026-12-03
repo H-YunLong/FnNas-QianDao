@@ -1,5 +1,5 @@
 appname               = com.yl.signcenter
-version               = 1.2.0
+version               = 1.3.0
 display_name          = 签到中心
 desc                  = 多站点自动签到工具：支持“登录取 Cookie → 签到”等多步骤串联，每天/间隔/Cron 三种定时，随机延迟、失败重试、响应关键字校验；签到结果可推送到 Bark、Server酱、钉钉、飞书、Telegram 或自定义 Webhook，并保留执行记录。<br><br>安装后在飞牛桌面打开「签到中心」，新建任务、填好请求地址与 Cookie，点「运行」调通后打开启用开关，即每天自动签到。
 platform              = all
@@ -12,4 +12,4 @@ os_min_version        = 0.9.0
 desktop_uidir         = ui
 desktop_applaunchname = com.yl.signcenter.Application
 ctl_stop              = true
-changelog             = 1.2.0 更新包直接下载到 NAS 并可一键安装；1.1.1 桌面入口改为窗口模式，在飞牛桌面点图标直接应用内打开；1.1.0 新增在线检查更新（GitHub 仓库 / version.json）；1.0.0 首个版本：多步骤签到、三种定时、随机延迟、失败重试、六种通知渠道、执行记录与配置备份
+changelog             = 1.3.0 应用以 root 身份运行，更新可一键安装；1.2.0 更新包直接下载到 NAS 并可一键安装；1.1.1 桌面入口改为窗口模式，在飞牛桌面点图标直接应用内打开；1.1.0 新增在线检查更新（GitHub 仓库 / version.json）；1.0.0 首个版本：多步骤签到、三种定时、随机延迟、失败重试、六种通知渠道、执行记录与配置备份

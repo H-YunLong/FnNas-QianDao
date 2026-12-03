@@ -29,11 +29,12 @@ import (
 //go:embed web/index.html
 var webFS embed.FS
 
-const appVersion = "1.2.0"
+const appVersion = "1.3.0"
 const defaultPort = 18086
 const defaultUpdateSource = "https://github.com/H-YunLong/FnNas-QianDao"
 
 var builtinChangeLog = []map[string]string{
+	{"version": "1.3.0", "date": "2026-12-04", "items": "应用改为 root 身份运行（package/config/privilege 的 run-as 改为 root，不再创建应用专用用户），因此「立即安装」可直接调用 trim-cli 完成升级；关于页显示当前运行身份"},
 	{"version": "1.2.0", "date": "2026-12-04", "items": "更新包改为下载到 NAS：在“关于”页点“下载到 NAS”，安装包直接落在应用数据目录（显示进度与路径），随后可尝试一键安装，失败时给出 SSH 安装命令"},
 	{"version": "1.1.1", "date": "2026-12-04", "items": "桌面入口改为窗口模式：在飞牛桌面点「签到中心」直接以应用窗口打开，不再跳转新浏览器标签页"},
 	{"version": "1.1.0", "date": "2026-12-03", "items": "新增在线检查更新：在“关于”页填写更新源（GitHub 仓库或 version.json 直链），一键检查新版本、查看更新说明并跳转下载安装包"},
@@ -1201,6 +1202,7 @@ func apiHandler(s *Store) http.Handler {
 			"vars":       s.state.Vars,
 			"settings":   s.state.Settings,
 			"running":    running,
+			"root":       os.Geteuid() == 0,
 			"serverTime": time.Now().Format("2006-01-02 15:04:05"),
 		})
 	})

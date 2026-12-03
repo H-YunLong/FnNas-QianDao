@@ -174,7 +174,7 @@ tr.detail td{background:var(--bg);font-family:ui-monospace,Menlo,Consolas,monosp
     <div class="card">
       <div class="between">
         <div>
-          <div class="name">签到中心 <span class="badge" id="verBadge2">v-</span></div>
+          <div class="name">签到中心 <span class="badge" id="verBadge2">v-</span> <span class="badge" id="runAsBadge">运行身份 -</span></div>
           <div class="muted" style="margin-top:4px">飞牛 fnOS 应用 · 单文件签到引擎 · 数据保存在应用数据目录</div>
         </div>
       </div>
@@ -301,6 +301,7 @@ async function load(){
     $('serverTime').textContent = '服务器时间 ' + j.serverTime;
     $('verBadge').textContent = 'v' + j.version;
     $('verBadge2').textContent = 'v' + j.version;
+    if($('runAsBadge')) $('runAsBadge').textContent = j.root ? '运行身份 root' : '运行身份 package';
     renderTasks(); renderLogs(); renderVars(); renderChannels(); renderAbout();
   }catch(e){
     $('serverTime').textContent = '连接失败';
