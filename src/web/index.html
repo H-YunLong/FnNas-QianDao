@@ -507,7 +507,7 @@ async function runAll(){
 
 /* ---------- 编辑器 ---------- */
 function blankStep(){
-  return {name:'', method:'GET', url:'', headers:'', body:'', timeout:20, expectStatus:'', mustContain:'', mustNotContain:'', alreadyWords:'', charset:'auto', extractName:'', extractRegex:'', extractMore:'', globalVar:false, cookieVar:''};
+  return {name:'', method:'GET', url:'', headers:'', body:'', timeout:20, expectStatus:'', mustContain:'', mustNotContain:'', alreadyWords:'', charset:'auto', extractName:'', extractRegex:'', extractMore:'', globalVar:false, cookieVar:'', mtop:false, mtopAppKey:''};
 }
 function openEditor(id){
   let t;
@@ -701,6 +701,10 @@ function renderSteps(){
       </div>
       <div class="row" style="margin-top:8px">
         <label class="chk"><input type="checkbox" class="s-globalvar" ${s.globalVar?'checked':''} onchange="stepField(${i},'globalVar',this.checked)"> 提取结果写入全局变量（跨任务复用）</label>
+        <label class="chk"><input type="checkbox" class="s-mtop" ${s.mtop?'checked':''} onchange="stepField(${i},'mtop',this.checked)"> 阿里 mtop 接口（淘宝/天猫这类，自动取 token 并算签名）</label>
+      </div>
+      <div class="grid" style="margin-top:6px">
+        <div><label class="fl">mtop appKey（留空默认 12574478）</label><input class="s-mtopkey" placeholder="12574478" value="${esc(s.mtopAppKey||'')}" oninput="stepField(${i},'mtopAppKey',this.value)"></div>
       </div>
     </div>`).join('');
 }
@@ -732,7 +736,9 @@ function collectSteps(){
       extractRegex: g('.s-extractre').value,
       extractMore: g('.s-extractmore').value,
       globalVar: g('.s-globalvar').checked,
-      cookieVar: g('.s-cookievar').value
+      cookieVar: g('.s-cookievar').value,
+      mtop: g('.s-mtop').checked,
+      mtopAppKey: g('.s-mtopkey').value
     };
   });
 }

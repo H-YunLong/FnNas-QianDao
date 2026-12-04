@@ -1,5 +1,5 @@
 {
-  "version": "1.7.1",
-  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.7.1/com.yl.signcenter.fpk",
-  "note": "自动清理磁盘：update 目录只保留当前版本和最新下载的安装包（中断的 .part 直接删），热更新成功后删除 .old 备份，info.log 超过 1MB 截断为最近 200KB。"
+  "version": "1.8.0",
+  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.8.0/com.yl.signcenter.fpk",
+  "note": "新增阿里 mtop 接口支持（淘宝/天猫 h5api）：勾选「阿里 mtop」后自动换 token、算 sign，可做淘宝淘金币签到，不再依赖一次性签名请求。"
 }

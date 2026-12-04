@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/md5"
 	"crypto/tls"
 	"embed"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -38,11 +40,12 @@ import (
 //go:embed web/index.html
 var webFS embed.FS
 
-const appVersion = "1.7.1"
+const appVersion = "1.8.0"
 const defaultPort = 18086
 const defaultUpdateSource = "https://github.com/H-YunLong/FnNas-QianDao"
 
 var builtinChangeLog = []map[string]string{
+	{"version": "1.8.0", "date": "2026-12-04", "items": "新增阿里 mtop 接口支持（淘宝/天猫的 h5api 接口）：步骤可勾选「阿里 mtop」，程序每次执行先用登录 Cookie 换一个新的 _m_h5_tk（mtop token 只有 90 分钟），再按 token+t+appKey+data 自动算 sign 发请求，不用再手工抓一次「只能成功一次」的签名请求；配合「已签到也算成功」可直接做淘宝淘金币签到"},
 	{"version": "1.7.1", "date": "2026-12-04", "items": "自动清理占空间的文件：update 目录只保留当前版本和最新下载的那一个安装包（旧的每版 6～7MB 的 fpk 自动删除）；热更新成功后删掉 signcenter-*.old 备份（自检失败仍保留用于回滚）；info.log 超过 1MB 时截断为最近 200KB"},
 	{"version": "1.7.0", "date": "2026-12-04", "items": "按同类开源实现（QD 框架、DailyCheckin）补齐实战中缺的三件事：① 响应编码自动识别，遇到 Discuz 这类 GBK 站点先把中文还原再比对关键字，中文关键字终于可靠；② 支持直接导入浏览器 HAR（Network 面板「全部另存为 .har」），并自动把请求体里从页面动态取到的隐藏字段（formhash、csrf、token 等）转成 ${变量} + 提取规则，不必再手动抓；③ 新增「已签到也算成功」关键字与登录态失效提示，避免重复签到被判失败、Cookie 过期看不出原因"},
 	{"version": "1.6.1", "date": "2026-12-04", "items": "录制新建增加「登录 Cookie」输入框和 Discuz 签到模板（签到页取 formhash 再提交），解决 52pojie 这类论坛登录态是 HttpOnly、脚本读不到 Cookie 导致创建的任务不生效的问题"},
@@ -77,6 +80,8 @@ type Step struct {
 	ExtractMore    string `json:"extractMore"` // 每行「变量名|正则」，一次抓多个隐藏字段
 	GlobalVar      bool   `json:"globalVar"`
 	CookieVar      string `json:"cookieVar"`
+	Mtop           bool   `json:"mtop"`      // 阿里 mtop 接口：自动取 token、算 sign
+	MtopAppKey     string `json:"mtopAppKey"` // 默认 12574478（淘宝网页版 h5）
 }
 
 type Schedule struct {
@@ -316,8 +321,99 @@ func normalizeCookie(raw string) string {
 	return strings.TrimSpace(strings.Trim(strings.TrimSpace(s), ";"))
 }
 
-func parseHHMM(s string) (int, int, bool) {
-	parts := strings.Split(strings.TrimSpace(s), ":")
+func md5Hex(s string) string {
+	sum := md5.Sum([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// headerValue 从「每行 Key: Value」的请求头文本里取某个头的值
+func headerValue(headers, key string) string {
+	for _, line := range strings.Split(headers, "\n") {
+		line = strings.TrimSpace(line)
+		i := strings.Index(line, ":")
+		if i <= 0 {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(line[:i]), key) {
+			return strings.TrimSpace(line[i+1:])
+		}
+	}
+	return ""
+}
+
+// mtopParts 把 mtop 地址拆成「基础地址 + 接口名」，接口名就是 /h5/ 后面那段
+func mtopParts(raw string) (string, string) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "", ""
+	}
+	path := strings.Trim(u.Path, "/")
+	segs := strings.Split(path, "/")
+	api := ""
+	for i, s := range segs {
+		if s == "h5" && i+1 < len(segs) {
+			api = segs[i+1]
+			break
+		}
+	}
+	if api == "" && len(segs) >= 2 {
+		api = segs[len(segs)-2]
+	}
+	base := u.Scheme + "://" + u.Host + "/"
+	if path != "" {
+		base += path
+		if !strings.HasSuffix(base, "/") {
+			base += "/"
+		}
+	}
+	return base, api
+}
+
+func jarToken(jar http.CookieJar, rawURL, name string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || jar == nil {
+		return ""
+	}
+	for _, c := range jar.Cookies(u) {
+		if c.Name == name {
+			return c.Value
+		}
+	}
+	return ""
+}
+
+// mtopToken 用一次「不带 sign」的请求换新 token（服务端通过 Set-Cookie 下发 _m_h5_tk）
+func mtopToken(client *http.Client, base, api, appKey, referer, ua string, timeout int) string {
+	q := url.Values{}
+	q.Set("jsv", "2.5.1")
+	q.Set("appKey", appKey)
+	q.Set("t", strconv.FormatInt(time.Now().UnixMilli(), 10))
+	q.Set("api", api)
+	q.Set("v", "1.0")
+	q.Set("type", "originaljson")
+	q.Set("dataType", "jsonp")
+	req, err := http.NewRequest("GET", base+"?"+q.Encode(), nil)
+	if err != nil {
+		return ""
+	}
+	if referer != "" {
+		req.Header.Set("Referer", referer)
+	}
+	if ua != "" {
+		req.Header.Set("User-Agent", ua)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+	defer cancel()
+	resp, err := client.Do(req.WithContext(ctx))
+	if err != nil {
+		return ""
+	}
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+	return jarToken(client.Jar, base, "_m_h5_tk")
+}
+
+func parseHHMM(s string) (int, int, bool) {	parts := strings.Split(strings.TrimSpace(s), ":")
 	if len(parts) != 2 {
 		return 0, 0, false
 	}
@@ -628,6 +724,59 @@ func (s *Store) execTask(t *Task, trigger string) LogEntry {
 		}
 		seedCookies(rawURL)
 		body := substitute(st.Body, vars)
+		mtopNote := ""
+		if st.Mtop {
+			base, api := mtopParts(rawURL)
+			if base == "" || api == "" {
+				entry.OK = false
+				details = append(details, fmt.Sprintf("%d. mtop 步骤的 URL 无法识别接口名（应形如 https://h5api.m.taobao.com/h5/<api>/1.0/）", i+1))
+				entry.Detail = strings.Join(details, "\n")
+				entry.Message = "第" + strconv.Itoa(i+1) + "步 mtop 地址无效"
+				break
+			}
+			appKey := strings.TrimSpace(st.MtopAppKey)
+			if appKey == "" {
+				appKey = "12574478"
+			}
+			dataJSON := strings.TrimSpace(body)
+			if dataJSON == "" {
+				dataJSON = "{}"
+			}
+			tmo := st.Timeout
+			if tmo <= 0 {
+				tmo = 20
+			}
+			// mtop 的 token 只有 90 分钟，每次执行先换一个新的，再按 token 算 sign
+			tok := mtopToken(client, base, api, appKey, headerValue(st.Headers, "Referer"), headerValue(st.Headers, "User-Agent"), tmo)
+			if tok == "" {
+				tok = jarToken(jar, base, "_m_h5_tk")
+			}
+			if tok == "" {
+				entry.OK = false
+				details = append(details, fmt.Sprintf("%d. mtop 取 token 失败（通常是登录 Cookie 已失效）", i+1))
+				entry.Detail = strings.Join(details, "\n")
+				entry.Message = "第" + strconv.Itoa(i+1) + "步取 mtop token 失败"
+				break
+			}
+			ts := time.Now().UnixMilli()
+			sign := md5Hex(strings.SplitN(tok, "_", 2)[0] + "&" + strconv.FormatInt(ts, 10) + "&" + appKey + "&" + dataJSON)
+			q := url.Values{}
+			q.Set("jsv", "2.5.1")
+			q.Set("appKey", appKey)
+			q.Set("t", strconv.FormatInt(ts, 10))
+			q.Set("sign", sign)
+			q.Set("v", "1.0")
+			q.Set("timeout", "5000")
+			q.Set("dataType", "jsonp")
+			q.Set("valueType", "original")
+			q.Set("jsonpIncPrefix", "tbbe")
+			q.Set("api", api)
+			q.Set("type", "originaljson")
+			rawURL = base + "?" + q.Encode()
+			body = "data=" + url.QueryEscape(dataJSON)
+			method = "POST"
+			mtopNote = "（mtop 自动签名）"
+		}
 		var reader io.Reader
 		if body != "" {
 			reader = strings.NewReader(body)
@@ -724,7 +873,7 @@ func (s *Store) execTask(t *Task, trigger string) LogEntry {
 		if len(preview) > 160 {
 			preview = preview[:160] + "..."
 		}
-		line := fmt.Sprintf("%d. %s %s → HTTP %d (%dms)", i+1, method, rawURL, resp.StatusCode, cost)
+		line := fmt.Sprintf("%d. %s %s → HTTP %d (%dms)%s", i+1, method, rawURL, resp.StatusCode, cost, mtopNote)
 		if okStep {
 			if already {
 				line += " ✓ 今日已签到（按成功处理）"
@@ -2986,3 +3135,4 @@ func main() {
 	}
 	_ = srv.Close()
 }
+
