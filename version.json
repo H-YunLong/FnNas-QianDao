@@ -1,5 +1,5 @@
 {
-  "version": "1.6.1",
-  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.6.1/com.yl.signcenter.fpk",
-  "note": "录制新建增加登录 Cookie 输入框与 Discuz 签到模板（签到页取 formhash 再提交），解决 52pojie 这类论坛 HttpOnly 登录态导致任务不生效的问题。"
+  "version": "1.7.0",
+  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.7.0/com.yl.signcenter.fpk",
+  "note": "响应编码自动识别（Discuz 的 GBK 页面也能按中文关键字判定）、支持导入浏览器 HAR 并自动把 formhash/csrf/token 等隐藏字段做成变量、新增「已签到也算成功」与登录态失效提示。"
 }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -29,16 +30,20 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 //go:embed web/index.html
 var webFS embed.FS
 
-const appVersion = "1.6.1"
+const appVersion = "1.7.0"
 const defaultPort = 18086
 const defaultUpdateSource = "https://github.com/H-YunLong/FnNas-QianDao"
 
 var builtinChangeLog = []map[string]string{
+	{"version": "1.7.0", "date": "2026-12-04", "items": "按同类开源实现（QD 框架、DailyCheckin）补齐实战中缺的三件事：① 响应编码自动识别，遇到 Discuz 这类 GBK 站点先把中文还原再比对关键字，中文关键字终于可靠；② 支持直接导入浏览器 HAR（Network 面板「全部另存为 .har」），并自动把请求体里从页面动态取到的隐藏字段（formhash、csrf、token 等）转成 ${变量} + 提取规则，不必再手动抓；③ 新增「已签到也算成功」关键字与登录态失效提示，避免重复签到被判失败、Cookie 过期看不出原因"},
 	{"version": "1.6.1", "date": "2026-12-04", "items": "录制新建增加「登录 Cookie」输入框和 Discuz 签到模板（签到页取 formhash 再提交），解决 52pojie 这类论坛登录态是 HttpOnly、脚本读不到 Cookie 导致创建的任务不生效的问题"},
 	{"version": "1.6.0", "date": "2026-12-04", "items": "新增自动更新开关：在「关于」页设置检查间隔，到点自动检查更新源，有新版本就下载到 NAS 并自动热更新重启；正在跑签到任务时跳过本轮，上次检查结果与时间会显示在页面上"},
 	{"version": "1.5.1", "date": "2026-12-04", "items": "修复「一键安装提示成功但版本没变」：安装命令返回后核对磁盘上的程序版本，仍是旧版就自动改走热更新；已是新版但进程还是旧的，则自动重启切换；页面同步显示安装器的原始输出"},
@@ -64,15 +69,18 @@ type Step struct {
 	ExpectStatus   string `json:"expectStatus"`
 	MustContain    string `json:"mustContain"`
 	MustNotContain string `json:"mustNotContain"`
+	AlreadyWords   string `json:"alreadyWords"` // 命中即视为成功（今日已签到、请勿重复等）
+	Charset        string `json:"charset"`      // auto(默认) | utf-8 | gbk | gb18030
 	ExtractName    string `json:"extractName"`
 	ExtractRegex   string `json:"extractRegex"`
+	ExtractMore    string `json:"extractMore"` // 每行「变量名|正则」，一次抓多个隐藏字段
 	GlobalVar      bool   `json:"globalVar"`
 	CookieVar      string `json:"cookieVar"`
 }
 
 type Schedule struct {
-	Mode     string `json:"mode"` // daily | interval | cron | manual
-	Time     string `json:"time"` // HH:MM
+	Mode     string `json:"mode"`     // daily | interval | cron | manual
+	Time     string `json:"time"`     // HH:MM
 	Interval int    `json:"interval"` // 小时
 	Cron     string `json:"cron"`
 	Jitter   int    `json:"jitter"` // 随机延迟上限（秒）
@@ -239,12 +247,72 @@ func statusMatch(expect string, code int) bool {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
-			}
+		}
 		if n, err := strconv.Atoi(p); err == nil && n == code {
 			return true
 		}
 	}
 	return false
+}
+
+var charsetRe = regexp.MustCompile(`(?i)charset\s*=\s*["']?([a-z0-9_\-]+)`)
+
+// decodeResp 把响应体统一转成 UTF-8：Discuz 论坛返回 GBK，直接按字符串比对会永远匹配不到中文关键字。
+func decodeResp(body []byte, contentType, forced string) string {
+	body = bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF})
+	cs := strings.ToLower(strings.TrimSpace(forced))
+	if cs == "" || cs == "auto" {
+		cs = ""
+		if m := charsetRe.FindStringSubmatch(contentType); m != nil {
+			cs = strings.ToLower(m[1])
+		}
+	}
+	if strings.Contains(cs, "gb") {
+		dec := simplifiedchinese.GBK
+		if strings.Contains(cs, "18030") {
+			dec = simplifiedchinese.GB18030
+		}
+		if out, err := dec.NewDecoder().Bytes(body); err == nil {
+			return string(out)
+		}
+	}
+	if (cs == "" || cs == "utf-8" || cs == "utf8") && !utf8.Valid(body) {
+		// 没声明编码又不是合法 UTF-8，多半是 GBK 站点漏写 charset
+		if out, err := simplifiedchinese.GBK.NewDecoder().Bytes(body); err == nil && utf8.Valid(out) {
+			return string(out)
+		}
+	}
+	return string(body)
+}
+
+// normalizeCookie 兼容三种粘贴方式：裸 Cookie、带「Cookie:」前缀、Netscape cookies.txt 的多行。
+func normalizeCookie(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "cookie:"), "Cookie:")
+	if strings.Contains(s, "\n") {
+		var pairs []string
+		for _, line := range strings.Split(s, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			f := strings.Split(line, "\t")
+			if len(f) >= 7 {
+				if strings.TrimSpace(f[5]) != "" {
+					pairs = append(pairs, strings.TrimSpace(f[5])+"="+strings.TrimSpace(f[6]))
+				}
+				continue
+			}
+			pairs = append(pairs, strings.TrimSuffix(line, ";"))
+		}
+		s = strings.Join(pairs, "; ")
+	}
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(strings.Trim(strings.TrimSpace(s), ";"))
 }
 
 func parseHHMM(s string) (int, int, bool) {
@@ -504,7 +572,7 @@ func (s *Store) execTask(t *Task, trigger string) LogEntry {
 	// 登录凭证：把录制时抓到的 Cookie 预置进 Cookie 罐，省掉登录步骤
 	seededHosts := map[string]bool{}
 	seedCookies := func(rawURL string) {
-		seed := strings.TrimSpace(t.CookieSeed)
+		seed := normalizeCookie(t.CookieSeed)
 		if seed == "" {
 			return
 		}
@@ -606,15 +674,26 @@ func (s *Store) execTask(t *Task, trigger string) LogEntry {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		resp.Body.Close()
 		cancel()
-		text := string(respBody)
+		text := decodeResp(respBody, resp.Header.Get("Content-Type"), st.Charset)
 		cost := time.Since(stepStart).Milliseconds()
 
 		okStep := statusMatch(st.ExpectStatus, resp.StatusCode)
 		failMsg := ""
+		already := false
 		if !okStep {
 			failMsg = fmt.Sprintf("状态码 %d 不符合", resp.StatusCode)
 		}
-		if okStep && st.MustContain != "" {
+		// 「今天已签到」「请勿重复」这类提示不代表任务失败
+		if okStep && st.AlreadyWords != "" {
+			for _, kw := range strings.Split(st.AlreadyWords, "|") {
+				kw = strings.TrimSpace(substitute(kw, vars))
+				if kw != "" && strings.Contains(text, kw) {
+					already = true
+					break
+				}
+			}
+		}
+		if okStep && st.MustContain != "" && !already {
 			for _, kw := range strings.Split(st.MustContain, "|") {
 				kw = strings.TrimSpace(substitute(kw, vars))
 				if kw != "" && !strings.Contains(text, kw) {
@@ -634,6 +713,11 @@ func (s *Store) execTask(t *Task, trigger string) LogEntry {
 				}
 			}
 		}
+		if !okStep {
+			if hint := failureHint(text, resp.StatusCode); hint != "" {
+				failMsg += hint
+			}
+		}
 
 		preview := strings.Join(strings.Fields(text), " ")
 		if len(preview) > 160 {
@@ -641,6 +725,9 @@ func (s *Store) execTask(t *Task, trigger string) LogEntry {
 		}
 		line := fmt.Sprintf("%d. %s %s → HTTP %d (%dms)", i+1, method, rawURL, resp.StatusCode, cost)
 		if okStep {
+			if already {
+				line += " ✓ 今日已签到（按成功处理）"
+			}
 			details = append(details, line+"\n   响应: "+preview)
 		} else {
 			details = append(details, line+" ✗ "+failMsg+"\n   响应: "+preview)
@@ -649,22 +736,8 @@ func (s *Store) execTask(t *Task, trigger string) LogEntry {
 			break
 		}
 
-		if st.ExtractRegex != "" && st.ExtractName != "" {
-			re, err := regexp.Compile(st.ExtractRegex)
-			if err == nil {
-				m := re.FindStringSubmatch(text)
-				if len(m) > 1 {
-					s.setVar(st.ExtractName, strings.TrimSpace(m[1]), st.GlobalVar, vars)
-					details = append(details, "   已提取变量 "+st.ExtractName)
-				} else if len(m) == 1 {
-					s.setVar(st.ExtractName, strings.TrimSpace(m[0]), st.GlobalVar, vars)
-					details = append(details, "   已提取变量 "+st.ExtractName)
-				} else {
-					details = append(details, "   未匹配到提取规则")
-				}
-			} else {
-				details = append(details, "   提取正则无效: "+err.Error())
-			}
+		for _, msg := range extractVars(s, st, text, vars) {
+			details = append(details, "   "+msg)
 		}
 		if st.CookieVar != "" {
 			if u, err := url.Parse(rawURL); err == nil {
@@ -709,6 +782,65 @@ func (s *Store) execTask(t *Task, trigger string) LogEntry {
 	s.saveLocked()
 	s.mu.Unlock()
 	return entry
+}
+
+// 把「变量名|正则」规则批量应用到响应文本（兼容旧的单条提取字段）
+func extractVars(s *Store, st Step, text string, vars map[string]string) []string {
+	var out []string
+	apply := func(name, pattern string) {
+		name = strings.TrimSpace(name)
+		pattern = strings.TrimSpace(pattern)
+		if name == "" || pattern == "" {
+			return
+		}
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			out = append(out, "提取规则无效("+name+"): "+err.Error())
+			return
+		}
+		m := re.FindStringSubmatch(text)
+		switch {
+		case len(m) > 1:
+			s.setVar(name, strings.TrimSpace(m[1]), st.GlobalVar, vars)
+			out = append(out, "已提取变量 "+name)
+		case len(m) == 1:
+			s.setVar(name, strings.TrimSpace(m[0]), st.GlobalVar, vars)
+			out = append(out, "已提取变量 "+name)
+		default:
+			out = append(out, "未匹配到变量 "+name+" 的提取规则")
+		}
+	}
+	apply(st.ExtractName, st.ExtractRegex)
+	for _, line := range strings.Split(st.ExtractMore, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		i := strings.Index(line, "|")
+		if i <= 0 {
+			out = append(out, "无法识别的提取规则: "+line)
+			continue
+		}
+		apply(line[:i], line[i+1:])
+	}
+	return out
+}
+
+// failureHint 从响应内容猜失败原因，省得用户对着 200 的提示页猜
+func failureHint(text string, code int) string {
+	low := strings.ToLower(text)
+	for _, k := range []string{"请先登录", "请登录", "登录后", "重新登录", "登录已过期", "login required", "not logged in", "please login"} {
+		if strings.Contains(low, strings.ToLower(k)) {
+			return "（疑似登录态失效：请在任务里更新登录 Cookie 后重试）"
+		}
+	}
+	if strings.Contains(low, "验证码") || strings.Contains(low, "captcha") {
+		return "（站点要求验证码，纯请求回放难以通过，建议先手工登录再更新 Cookie）"
+	}
+	if code == 403 {
+		return "（403：可能被风控拦截，可增大随机延迟或更换 User-Agent）"
+	}
+	return ""
 }
 
 func (s *Store) runTaskWithRetry(t *Task, trigger string) LogEntry {
@@ -1092,7 +1224,11 @@ func jobSnapshot() updateJob {
 func downloadUpdate(s *Store, dlURL, version string) {
 	dir := filepath.Join(filepath.Dir(s.file), "update")
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Error = "创建下载目录失败: " + err.Error() })
+		setJob(func(j *updateJob) {
+			j.Running = false
+			j.Stage = "error"
+			j.Error = "创建下载目录失败: " + err.Error()
+		})
 		return
 	}
 	name := "com.yl.signcenter.fpk"
@@ -1105,23 +1241,39 @@ func downloadUpdate(s *Store, dlURL, version string) {
 	client := &http.Client{Timeout: 15 * time.Minute}
 	req, err := http.NewRequest(http.MethodGet, dlURL, nil)
 	if err != nil {
-		setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Error = "下载地址无效: " + err.Error() })
+		setJob(func(j *updateJob) {
+			j.Running = false
+			j.Stage = "error"
+			j.Error = "下载地址无效: " + err.Error()
+		})
 		return
 	}
 	req.Header.Set("User-Agent", "signcenter")
 	resp, err := client.Do(req)
 	if err != nil {
-		setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Error = "连接下载地址失败: " + err.Error() })
+		setJob(func(j *updateJob) {
+			j.Running = false
+			j.Stage = "error"
+			j.Error = "连接下载地址失败: " + err.Error()
+		})
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Error = fmt.Sprintf("下载失败，HTTP %d", resp.StatusCode) })
+		setJob(func(j *updateJob) {
+			j.Running = false
+			j.Stage = "error"
+			j.Error = fmt.Sprintf("下载失败，HTTP %d", resp.StatusCode)
+		})
 		return
 	}
 	f, err := os.Create(tmp)
 	if err != nil {
-		setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Error = "写入文件失败: " + err.Error() })
+		setJob(func(j *updateJob) {
+			j.Running = false
+			j.Stage = "error"
+			j.Error = "写入文件失败: " + err.Error()
+		})
 		return
 	}
 	total := resp.ContentLength
@@ -1135,7 +1287,11 @@ func downloadUpdate(s *Store, dlURL, version string) {
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				f.Close()
 				os.Remove(tmp)
-				setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Error = "写入文件失败: " + werr.Error() })
+				setJob(func(j *updateJob) {
+					j.Running = false
+					j.Stage = "error"
+					j.Error = "写入文件失败: " + werr.Error()
+				})
 				return
 			}
 			done += int64(n)
@@ -1150,13 +1306,22 @@ func downloadUpdate(s *Store, dlURL, version string) {
 		if rerr != nil {
 			f.Close()
 			os.Remove(tmp)
-			setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Done = done; j.Error = "下载中断: " + rerr.Error() })
+			setJob(func(j *updateJob) {
+				j.Running = false
+				j.Stage = "error"
+				j.Done = done
+				j.Error = "下载中断: " + rerr.Error()
+			})
 			return
 		}
 	}
 	if err := f.Close(); err != nil {
 		os.Remove(tmp)
-		setJob(func(j *updateJob) { j.Running = false; j.Stage = "error"; j.Error = "保存文件失败: " + err.Error() })
+		setJob(func(j *updateJob) {
+			j.Running = false
+			j.Stage = "error"
+			j.Error = "保存文件失败: " + err.Error()
+		})
 		return
 	}
 	if err := os.Rename(tmp, dst); err != nil {
@@ -1749,15 +1914,46 @@ func buildDraft(p recordPayload) (*Task, string) {
 		}
 	}
 
+	// 签到请求体里如果带着页面上的动态字段（formhash/csrf），把之前取到它的那次 GET 也串进来
+	prepIdx := -1
+	if pairs := parseBodyParams(cands[bestCheck].Body); len(pairs) > 0 {
+		for i := 0; i < bestCheck; i++ {
+			if strings.ToUpper(cands[i].Method) != "GET" || cands[i].Resp == "" {
+				continue
+			}
+			for _, v := range pairs {
+				if len(v) >= 8 && strings.Contains(cands[i].Resp, v) {
+					prepIdx = i
+					break
+				}
+			}
+		}
+	}
+
 	steps := []Step{}
+	src := []recordItem{}
 	note := "已按录制的请求生成任务"
 	if loginIdx >= 0 && loginIdx != bestCheck {
 		steps = append(steps, stepFromRecord(cands[loginIdx], "登录"))
+		src = append(src, cands[loginIdx])
 		note = "已生成「登录 + 签到」两步"
 	} else {
 		note = "只识别到签到请求，登录凭证放在 Cookie 字段里复用"
 	}
-	steps = append(steps, stepFromRecord(cands[bestCheck], "签到"))
+	if prepIdx >= 0 && prepIdx != loginIdx {
+		steps = append(steps, stepFromRecord(cands[prepIdx], "取页面隐藏字段"))
+		src = append(src, cands[prepIdx])
+		note = "已生成「打开页面取隐藏字段 + 签到」两步"
+	}
+	st := stepFromRecord(cands[bestCheck], "签到")
+	st.AlreadyWords = "已经签到|已签到|签到成功|签到过了|请勿重复"
+	steps = append(steps, st)
+	src = append(src, cands[bestCheck])
+
+	// 请求体里的隐藏字段如果来自先前响应，就改成 ${变量} 并自动加提取规则
+	if got := autoTemplate(steps, src); len(got) > 0 {
+		note += "，已自动提取隐藏字段：" + strings.Join(got, "、")
+	}
 
 	name := host
 	if name == "" {
@@ -1768,7 +1964,7 @@ func buildDraft(p recordPayload) (*Task, string) {
 		Site:       host,
 		Enabled:    true,
 		Steps:      steps,
-		CookieSeed: strings.TrimSpace(p.Cookie),
+		CookieSeed: normalizeCookie(p.Cookie),
 		Retry:      1,
 		NotifyOn:   "always",
 		Schedule:   Schedule{Mode: "daily", Time: "08:00", Interval: 24, Cron: "0 8 * * *", Jitter: 60},
@@ -1890,6 +2086,181 @@ func parseCurl(cmd string) (*recordPayload, error) {
 	p.PageURL = rawURL
 	p.Requests = []recordItem{item}
 	return p, nil
+}
+
+// ---------------- HAR 导入 ----------------
+
+type harFile struct {
+	Log struct {
+		Entries []struct {
+			Request struct {
+				Method   string                         `json:"method"`
+				URL      string                         `json:"url"`
+				Headers  []struct{ Name, Value string } `json:"headers"`
+				PostData struct {
+					Text string `json:"text"`
+				} `json:"postData"`
+			} `json:"request"`
+			Response struct {
+				Status  int `json:"status"`
+				Content struct {
+					Text     string `json:"text"`
+					Encoding string `json:"encoding"`
+				} `json:"content"`
+			} `json:"response"`
+		} `json:"entries"`
+	} `json:"log"`
+}
+
+// 浏览器 Network 面板「全部另存为 .har」→ 录制的请求列表
+func harToRecord(raw []byte) (*recordPayload, error) {
+	var h harFile
+	if err := json.Unmarshal(raw, &h); err != nil {
+		return nil, fmt.Errorf("HAR 解析失败: " + err.Error())
+	}
+	if len(h.Log.Entries) == 0 {
+		return nil, fmt.Errorf("HAR 里没有请求记录")
+	}
+	p := &recordPayload{}
+	for _, e := range h.Log.Entries {
+		if len(p.Requests) >= 300 {
+			break
+		}
+		it := recordItem{Method: strings.ToUpper(e.Request.Method), URL: e.Request.URL, Status: e.Response.Status, Headers: map[string]string{}}
+		for _, hd := range e.Request.Headers {
+			k := strings.TrimSpace(hd.Name)
+			if strings.EqualFold(k, "cookie") {
+				if p.Cookie == "" {
+					p.Cookie = hd.Value
+				}
+				continue
+			}
+			if k != "" {
+				it.Headers[k] = hd.Value
+			}
+		}
+		it.Body = e.Request.PostData.Text
+		resp := e.Response.Content.Text
+		if strings.EqualFold(e.Response.Content.Encoding, "base64") {
+			if b, err := base64.StdEncoding.DecodeString(resp); err == nil {
+				resp = string(b)
+			}
+		}
+		if len(resp) > 1<<20 {
+			resp = resp[:1<<20]
+		}
+		it.Resp = resp
+		if p.PageURL == "" && (strings.Contains(strings.ToLower(it.URL), "sign") || strings.Contains(it.URL, "签到")) {
+			p.PageURL = it.URL
+		}
+		p.Requests = append(p.Requests, it)
+	}
+	if p.PageURL == "" && len(p.Requests) > 0 {
+		p.PageURL = p.Requests[0].URL
+	}
+	return p, nil
+}
+
+// 解析请求体里的键值（表单或 JSON 都认）
+func parseBodyParams(body string) map[string]string {
+	out := map[string]string{}
+	b := strings.TrimSpace(body)
+	if b == "" {
+		return out
+	}
+	if strings.HasPrefix(b, "{") {
+		var m map[string]interface{}
+		if json.Unmarshal([]byte(b), &m) == nil {
+			for k, v := range m {
+				if s, ok := v.(string); ok {
+					out[k] = s
+				}
+			}
+		}
+		return out
+	}
+	if vals, err := url.ParseQuery(b); err == nil {
+		for k, v := range vals {
+			if len(v) > 0 {
+				out[k] = v[0]
+			}
+		}
+	}
+	return out
+}
+
+// 给隐藏字段（formhash/csrf/token）找一条能从页面里抓到它的正则
+func pickExtractRegex(name, value, resp string) string {
+	cands := []string{
+		`(?i)` + regexp.QuoteMeta(name) + `["']?\s*[:=]\s*["']?([0-9A-Za-z_\-]{6,})`,
+		`(?i)name\s*=\s*["']?` + regexp.QuoteMeta(name) + `["']?[^>]{0,120}?value\s*=\s*["']?([^"'\s>]+)`,
+		`(?i)value\s*=\s*["']?([^"'\s>]+)["']?[^>]{0,120}?name\s*=\s*["']?` + regexp.QuoteMeta(name),
+	}
+	for _, c := range cands {
+		re, err := regexp.Compile(c)
+		if err != nil {
+			continue
+		}
+		m := re.FindStringSubmatch(resp)
+		if len(m) > 1 && strings.TrimSpace(m[1]) == value {
+			return c
+		}
+	}
+	return ""
+}
+
+func hasExtractRule(st Step, name string) bool {
+	if strings.TrimSpace(st.ExtractName) == name {
+		return true
+	}
+	for _, line := range strings.Split(st.ExtractMore, "\n") {
+		if i := strings.Index(line, "|"); i > 0 && strings.TrimSpace(line[:i]) == name {
+			return true
+		}
+	}
+	return false
+}
+
+// 把「签到请求体里、来自前面响应页面」的动态值换成 ${变量}，并在前面步骤加提取规则
+func autoTemplate(steps []Step, src []recordItem) []string {
+	var got []string
+	for j := 1; j < len(steps) && j < len(src); j++ {
+		pairs := parseBodyParams(steps[j].Body)
+		keys := make([]string, 0, len(pairs))
+		for k := range pairs {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := pairs[k]
+			if len(v) < 8 || strings.Contains(v, "${") {
+				continue
+			}
+			for i := 0; i < j; i++ {
+				if !strings.Contains(src[i].Resp, v) {
+					continue
+				}
+				pat := pickExtractRegex(k, v, src[i].Resp)
+				if pat == "" || hasExtractRule(steps[i], k) {
+					continue
+				}
+				if strings.TrimSpace(steps[i].ExtractName) == "" && strings.TrimSpace(steps[i].ExtractRegex) == "" {
+					steps[i].ExtractName, steps[i].ExtractRegex = k, pat
+				} else {
+					steps[i].ExtractMore = strings.TrimSpace(steps[i].ExtractMore + "\n" + k + "|" + pat)
+				}
+				if strings.Contains(steps[j].Body, k+"="+v) {
+					steps[j].Body = strings.Replace(steps[j].Body, k+"="+v, k+"=${"+k+"}", 1)
+				} else if strings.Contains(steps[j].Body, `"`+k+`":"`+v+`"`) {
+					steps[j].Body = strings.Replace(steps[j].Body, `"`+k+`":"`+v+`"`, `"`+k+`":"${`+k+`}"`, 1)
+				}
+				steps[j].Name = strings.TrimSpace(steps[j].Name)
+				got = append(got, k)
+				break
+			}
+		}
+	}
+	return got
 }
 
 func apiHandler(s *Store) http.Handler {
@@ -2213,17 +2584,29 @@ func apiHandler(s *Store) http.Handler {
 			errJSON(w, 400, "安装包不存在，请重新下载")
 			return
 		}
-		setJob(func(jj *updateJob) { jj.Stage = "installing"; jj.Message = "正在调用应用中心安装…"; jj.Error = "" })
+		setJob(func(jj *updateJob) {
+			jj.Stage = "installing"
+			jj.Message = "正在调用应用中心安装…"
+			jj.Error = ""
+		})
 		fp := j.Path
 		want := j.Version
 		go func() {
 			ok, out := tryInstall(fp)
 			if !ok {
-				setJob(func(jj *updateJob) { jj.Stage = "manual"; jj.Message = "自动安装未成功，请用下面的命令手动安装"; jj.Error = out })
+				setJob(func(jj *updateJob) {
+					jj.Stage = "manual"
+					jj.Message = "自动安装未成功，请用下面的命令手动安装"
+					jj.Error = out
+				})
 				return
 			}
 			// 关键字：安装命令退出码为 0 不代表文件真的换了，直接跑一遍磁盘上的二进制确认
-			setJob(func(jj *updateJob) { jj.Stage = "installcheck"; jj.Message = "安装命令执行成功，正在核对磁盘上的程序版本…"; jj.Error = out })
+			setJob(func(jj *updateJob) {
+				jj.Stage = "installcheck"
+				jj.Message = "安装命令执行成功，正在核对磁盘上的程序版本…"
+				jj.Error = out
+			})
 			time.Sleep(3 * time.Second)
 			disk := diskAppVersion()
 			if disk == "" {
@@ -2296,14 +2679,26 @@ func apiHandler(s *Store) http.Handler {
 			errJSON(w, 400, "热更新只接受本仓库 Release 的安装包，当前来源不受信任")
 			return
 		}
-		setJob(func(jj *updateJob) { jj.Stage = "hotchecking"; jj.Message = "正在校验并替换程序文件…"; jj.Error = "" })
+		setJob(func(jj *updateJob) {
+			jj.Stage = "hotchecking"
+			jj.Message = "正在校验并替换程序文件…"
+			jj.Error = ""
+		})
 		go func() {
 			ver, err := hotUpdate(j.Path)
 			if err != nil {
-				setJob(func(jj *updateJob) { jj.Stage = "error"; jj.Error = err.Error(); jj.Message = "热更新失败，程序未改动" })
+				setJob(func(jj *updateJob) {
+					jj.Stage = "error"
+					jj.Error = err.Error()
+					jj.Message = "热更新失败，程序未改动"
+				})
 				return
 			}
-			setJob(func(jj *updateJob) { jj.Stage = "hotdone"; jj.Message = "已热更新到 v" + ver + "，正在重启"; jj.Error = "" })
+			setJob(func(jj *updateJob) {
+				jj.Stage = "hotdone"
+				jj.Message = "已热更新到 v" + ver + "，正在重启"
+				jj.Error = ""
+			})
 			time.Sleep(300 * time.Millisecond)
 			scheduleSelfRestart(s)
 			time.Sleep(2 * time.Second)
@@ -2317,7 +2712,7 @@ func apiHandler(s *Store) http.Handler {
 			errJSON(w, 405, "method not allowed")
 			return
 		}
-		body, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 32<<20))
 		raw := strings.TrimSpace(string(body))
 		var wrapper struct {
 			Raw string `json:"raw"`
@@ -2330,7 +2725,15 @@ func apiHandler(s *Store) http.Handler {
 			return
 		}
 		var p recordPayload
-		if strings.HasPrefix(raw, "{") {
+		lowerRaw := strings.ToLower(raw)
+		if strings.HasPrefix(raw, "{") && strings.Contains(lowerRaw, `"entries"`) && strings.Contains(lowerRaw, `"log"`) {
+			pp, err := harToRecord([]byte(raw))
+			if err != nil {
+				errJSON(w, 400, err.Error())
+				return
+			}
+			p = *pp
+		} else if strings.HasPrefix(raw, "{") {
 			if err := json.Unmarshal([]byte(raw), &p); err != nil {
 				errJSON(w, 400, "录制数据解析失败: "+err.Error())
 				return
@@ -2343,7 +2746,7 @@ func apiHandler(s *Store) http.Handler {
 			}
 			p = *pp
 		} else {
-			errJSON(w, 400, "无法识别的内容：请粘贴录制结果，或浏览器里「复制为 cURL」的命令")
+			errJSON(w, 400, "无法识别的内容：请粘贴录制结果、浏览器导出的 .har，或「复制为 cURL」的命令")
 			return
 		}
 		task, note := buildDraft(p)
@@ -2470,4 +2873,3 @@ func main() {
 	}
 	_ = srv.Close()
 }
-

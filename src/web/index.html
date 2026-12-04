@@ -249,15 +249,20 @@ tr.detail td{background:var(--bg);font-family:ui-monospace,Menlo,Consolas,monosp
         1. 点「打开登录页」，按平时的方式登录（验证码、短信都在你自己浏览器里完成）。<br>
         2. 登录后留在该网站页面，按 F12 打开 Console，粘贴刚复制的脚本并回车。<br>
         3. 点一次「签到」按钮，页面右下角会出现录制面板，点「复制结果」。<br>
-        4. 把结果粘贴到下面的框，点「生成任务」，剩下的定时和通知按需改。
+        4. 把结果粘贴到下面的框，点「生成任务」，剩下的定时和通知按需改。<br>
+        5. 不想装脚本也行：F12 → Network 面板右键「全部另存为 .har」，用下方「选择 .har 文件」导入。
       </div>
       <div style="margin-top:14px">
         <label class="fl">登录 Cookie（可选。有些站点的登录态是 HttpOnly，脚本读不到，只能从这里补）</label>
         <textarea id="rec-cookie" placeholder="htVC_2132_auth=...; htVC_2132_saltkey=..." style="height:56px;font-size:12px"></textarea>
       </div>
       <div style="margin-top:14px">
-        <label class="fl">粘贴录制结果（也支持浏览器「复制为 cURL」的整条命令）</label>
-        <textarea id="rec-raw" placeholder="粘贴 JSON 录制结果，或 curl 'https://...' -H '...' 整条命令"></textarea>
+        <label class="fl">粘贴录制结果 / HAR / cURL</label>
+        <textarea id="rec-raw" placeholder="支持三种：① 本页采集脚本的 JSON；② 浏览器 Network 面板「全部另存为 .har」的内容；③ 「复制为 cURL」整条命令"></textarea>
+        <div class="row" style="margin-top:8px">
+          <label class="btn sm" style="cursor:pointer">选择 .har 文件<input type="file" id="rec-har-file" accept=".har,.json,application/json" style="display:none" onchange="loadHarFile(this)"></label>
+          <span class="muted">导出 HAR 后会自动把 formhash、csrf、token 这类隐藏字段做成 ${变量} 并加好提取规则</span>
+        </div>
       </div>
       <div class="row" style="margin-top:10px">
         <button class="btn primary" onclick="makeDraft()">生成任务</button>
@@ -502,7 +507,7 @@ async function runAll(){
 
 /* ---------- 编辑器 ---------- */
 function blankStep(){
-  return {name:'', method:'GET', url:'', headers:'', body:'', timeout:20, expectStatus:'', mustContain:'', mustNotContain:'', extractName:'', extractRegex:'', globalVar:false, cookieVar:''};
+  return {name:'', method:'GET', url:'', headers:'', body:'', timeout:20, expectStatus:'', mustContain:'', mustNotContain:'', alreadyWords:'', charset:'auto', extractName:'', extractRegex:'', extractMore:'', globalVar:false, cookieVar:''};
 }
 function openEditor(id){
   let t;
@@ -571,6 +576,20 @@ async function copyRecScript(){
   const ok = await copyText(recScript());
   toast(ok ? '脚本已复制，去目标网站的控制台粘贴' : '复制失败，点「查看脚本」手动复制');
 }
+function loadHarFile(input){
+  const f = input.files && input.files[0];
+  if(!f) return;
+  const rd = new FileReader();
+  rd.onload = () => {
+    const txt = String(rd.result || '');
+    if(!txt.trim()){ toast('文件是空的'); return; }
+    $('rec-raw').value = txt;
+    $('rec-msg').textContent = '已载入 ' + (f.name || 'HAR') + '（' + Math.max(1, Math.round(txt.length/1024)) + ' KB），点「生成任务」解析';
+  };
+  rd.onerror = () => toast('文件读取失败');
+  rd.readAsText(f);
+  input.value = '';
+}
 async function makeDraft(){
   const raw = $('rec-raw').value.trim();
   if(!raw){ toast('请先粘贴录制结果或 cURL'); return; }
@@ -604,12 +623,12 @@ function discuzTemplate(){
     cookieSeed: cookie,
     schedule:{mode:'daily', time:'08:10', interval:24, cron:'10 8 * * *', jitter:120},
     steps:[
-      {name:'打开签到页取 formhash', method:'GET', url:signPage, headers:'User-Agent: ' + ua, body:'', timeout:20,
-       expectStatus:'', mustContain:'', mustNotContain:'', extractName:'formhash', extractRegex:'formhash=([0-9a-zA-Z]+)', globalVar:false, cookieVar:''},
+      {name:'打开签到页取 formhash', method:'GET', url:signPage, headers:'User-Agent: ' + ua, body:'', timeout:20, charset:'auto',
+       expectStatus:'', mustContain:'', mustNotContain:'', alreadyWords:'', extractName:'formhash', extractRegex:'formhash=([0-9a-zA-Z]+)', extractMore:'', globalVar:false, cookieVar:''},
       {name:'提交签到', method:'POST', url:postURL,
        headers:'Content-Type: application/x-www-form-urlencoded; charset=UTF-8\nX-Requested-With: XMLHttpRequest\nReferer: ' + signPage + '\nUser-Agent: ' + ua,
-       body:'formhash=${formhash}&qdxq=kx&qdmode=3&todaysay=&fastreply=0', timeout:20,
-       expectStatus:'200', mustContain:'', mustNotContain:'', extractName:'', extractRegex:'', globalVar:false, cookieVar:''}
+       body:'formhash=${formhash}&qdxq=kx&qdmode=3&todaysay=&fastreply=0', timeout:20, charset:'auto',
+       expectStatus:'200', mustContain:'', mustNotContain:'', alreadyWords:'签到成功|已经签到|已签到|已经签过|请勿重复', extractName:'', extractRegex:'', extractMore:'', globalVar:false, cookieVar:''}
     ]
   };
   closeRec();
@@ -661,13 +680,24 @@ function renderSteps(){
       <div class="grid" style="margin-top:10px">
         <div><label class="fl">超时（秒）</label><input class="s-timeout" type="number" min="1" max="120" value="${s.timeout||20}" oninput="stepField(${i},'timeout',+this.value)"></div>
         <div><label class="fl">期望状态码</label><input class="s-expect" placeholder="留空 = 2xx/3xx，可填 200 或 2xx" value="${esc(s.expectStatus)}" oninput="stepField(${i},'expectStatus',this.value)"></div>
+        <div><label class="fl">响应编码</label>
+          <select class="s-charset" onchange="stepField(${i},'charset',this.value)">
+            ${[['auto','自动识别（推荐）'],['utf-8','UTF-8'],['gbk','GBK'],['gb18030','GB18030']].map(([v,t])=>`<option value="${v}" ${(s.charset||'auto')===v?'selected':''}>${t}</option>`).join('')}
+          </select>
+        </div>
         <div><label class="fl">响应必须包含（| 分隔）</label><input class="s-contain" placeholder="签到成功" value="${esc(s.mustContain)}" oninput="stepField(${i},'mustContain',this.value)"></div>
         <div><label class="fl">响应禁止包含（| 分隔）</label><input class="s-notcontain" placeholder="请先登录" value="${esc(s.mustNotContain)}" oninput="stepField(${i},'mustNotContain',this.value)"></div>
+        <div><label class="fl">已签到也算成功（| 分隔）</label><input class="s-already" placeholder="已经签到|已签到|签到成功" value="${esc(s.alreadyWords)}" oninput="stepField(${i},'alreadyWords',this.value)"></div>
       </div>
       <div class="grid" style="margin-top:10px">
         <div><label class="fl">提取变量名</label><input class="s-extractname" placeholder="cookie / token" value="${esc(s.extractName)}" oninput="stepField(${i},'extractName',this.value)"></div>
         <div><label class="fl">提取正则（取第 1 个分组）</label><input class="s-extractre" placeholder="csrf_token=&quot;(.*?)&quot;" value="${esc(s.extractRegex)}" oninput="stepField(${i},'extractRegex',this.value)"></div>
         <div><label class="fl">Cookie 变量名（自动收集响应 Cookie）</label><input class="s-cookievar" placeholder="cookie" value="${esc(s.cookieVar)}" oninput="stepField(${i},'cookieVar',this.value)"></div>
+      </div>
+      <div class="grid" style="margin-top:10px">
+        <div><label class="fl">更多提取规则（每行 变量名|正则，取第 1 个分组）</label>
+          <textarea class="s-extractmore" placeholder="formhash|formhash=([0-9a-zA-Z]+)" oninput="stepField(${i},'extractMore',this.value)">${esc(s.extractMore)}</textarea>
+        </div>
       </div>
       <div class="row" style="margin-top:8px">
         <label class="chk"><input type="checkbox" class="s-globalvar" ${s.globalVar?'checked':''} onchange="stepField(${i},'globalVar',this.checked)"> 提取结果写入全局变量（跨任务复用）</label>
@@ -696,8 +726,11 @@ function collectSteps(){
       expectStatus: g('.s-expect').value,
       mustContain: g('.s-contain').value,
       mustNotContain: g('.s-notcontain').value,
+      alreadyWords: g('.s-already').value,
+      charset: g('.s-charset').value,
       extractName: g('.s-extractname').value,
       extractRegex: g('.s-extractre').value,
+      extractMore: g('.s-extractmore').value,
       globalVar: g('.s-globalvar').checked,
       cookieVar: g('.s-cookievar').value
     };
