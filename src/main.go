@@ -38,11 +38,12 @@ import (
 //go:embed web/index.html
 var webFS embed.FS
 
-const appVersion = "1.7.0"
+const appVersion = "1.7.1"
 const defaultPort = 18086
 const defaultUpdateSource = "https://github.com/H-YunLong/FnNas-QianDao"
 
 var builtinChangeLog = []map[string]string{
+	{"version": "1.7.1", "date": "2026-12-04", "items": "自动清理占空间的文件：update 目录只保留当前版本和最新下载的那一个安装包（旧的每版 6～7MB 的 fpk 自动删除）；热更新成功后删掉 signcenter-*.old 备份（自检失败仍保留用于回滚）；info.log 超过 1MB 时截断为最近 200KB"},
 	{"version": "1.7.0", "date": "2026-12-04", "items": "按同类开源实现（QD 框架、DailyCheckin）补齐实战中缺的三件事：① 响应编码自动识别，遇到 Discuz 这类 GBK 站点先把中文还原再比对关键字，中文关键字终于可靠；② 支持直接导入浏览器 HAR（Network 面板「全部另存为 .har」），并自动把请求体里从页面动态取到的隐藏字段（formhash、csrf、token 等）转成 ${变量} + 提取规则，不必再手动抓；③ 新增「已签到也算成功」关键字与登录态失效提示，避免重复签到被判失败、Cookie 过期看不出原因"},
 	{"version": "1.6.1", "date": "2026-12-04", "items": "录制新建增加「登录 Cookie」输入框和 Discuz 签到模板（签到页取 formhash 再提交），解决 52pojie 这类论坛登录态是 HttpOnly、脚本读不到 Cookie 导致创建的任务不生效的问题"},
 	{"version": "1.6.0", "date": "2026-12-04", "items": "新增自动更新开关：在「关于」页设置检查间隔，到点自动检查更新源，有新版本就下载到 NAS 并自动热更新重启；正在跑签到任务时跳过本轮，上次检查结果与时间会显示在页面上"},
@@ -1339,7 +1340,114 @@ func downloadUpdate(s *Store, dlURL, version string) {
 		j.Message = "安装包已下载到 NAS"
 		j.Error = ""
 	})
+	// 旧版本的安装包没有保留价值，直接清掉
+	pruneUpdateDir(dir, version)
 	log.Printf("更新包已下载: %s (%d bytes)", dst, done)
+}
+
+// ---------------- 磁盘清理 ----------------
+
+// pruneUpdateDir 最多保留两个安装包：当前版本对应的、以及最新下载的那个（可能是待安装的新版），其余删除。
+func pruneUpdateDir(dir, keepVersion string) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type item struct {
+		name string
+		mod  time.Time
+	}
+	var files []item
+	for _, e := range ents {
+		full := filepath.Join(dir, e.Name())
+		if e.IsDir() {
+			_ = os.RemoveAll(full)
+			continue
+		}
+		// 中断的下载临时文件没有保留价值
+		if strings.HasSuffix(e.Name(), ".part") || strings.HasSuffix(e.Name(), ".tmp") {
+			_ = os.Remove(full)
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, item{name: e.Name(), mod: info.ModTime()})
+	}
+	if len(files) <= 1 {
+		return
+	}
+	keepVer, keepNew := -1, -1
+	if keepVersion != "" {
+		for i, f := range files {
+			if strings.Contains(f.name, keepVersion) && (keepVer < 0 || f.mod.After(files[keepVer].mod)) {
+				keepVer = i
+			}
+		}
+	}
+	for i := range files {
+		if keepNew < 0 || files[i].mod.After(files[keepNew].mod) {
+			keepNew = i
+		}
+	}
+	for i, f := range files {
+		if i == keepVer || i == keepNew {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, f.name))
+	}
+}
+
+// cleanupAppArtifacts 清掉热更新留下的 .old 备份和临时 .new；能跑到这里说明新进程已经起来了。
+func cleanupAppArtifacts() {
+	dest := updateAppDest()
+	if dest == "" {
+		return
+	}
+	ents, err := os.ReadDir(dest)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		n := e.Name()
+		if strings.HasSuffix(n, ".old") || strings.HasSuffix(n, ".new") {
+			_ = os.Remove(filepath.Join(dest, n))
+		}
+	}
+}
+
+// trimFileTail 文件超过 max 时只保留末尾 keep 字节，避免日志无限增长。
+func trimFileTail(path string, max, keep int64) {
+	st, err := os.Stat(path)
+	if err != nil || st.Size() <= max {
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	off := st.Size() - keep
+	if off < 0 {
+		off = 0
+	}
+	buf := make([]byte, st.Size()-off)
+	if _, err := f.ReadAt(buf, off); err != nil {
+		return
+	}
+	_ = os.WriteFile(path, buf, 0644)
+}
+
+// pkgVarDir 与 scheduleSelfRestart 使用同一套规则定位应用数据（VAR）目录。
+func pkgVarDir(dataDir string) string {
+	if v := os.Getenv("TRIM_PKGVAR"); v != "" {
+		return v
+	}
+	if filepath.Base(dataDir) == "data" {
+		return filepath.Dir(dataDir)
+	}
+	return dataDir
 }
 
 // fnOS 的 trim-cli 通常在 /usr/trim/bin，而应用由 cmd/main 拉起时 PATH 很干净，
@@ -2821,6 +2929,11 @@ func main() {
 	if err := os.MkdirAll(dataDir, 0755); err != nil {
 		log.Fatalf("创建数据目录失败: %v", err)
 	}
+	// 启动即清理：旧安装包、热更新备份、超大的重启日志
+	pruneUpdateDir(filepath.Join(dataDir, "update"), appVersion)
+	cleanupAppArtifacts()
+	trimFileTail(filepath.Join(pkgVarDir(dataDir), "info.log"), 1<<20, 200<<10)
+	trimFileTail(filepath.Join(dataDir, "info.log"), 1<<20, 200<<10)
 	if port <= 0 {
 		port = defaultPort
 	}

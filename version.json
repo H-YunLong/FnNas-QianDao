@@ -1,5 +1,5 @@
 {
-  "version": "1.7.0",
-  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.7.0/com.yl.signcenter.fpk",
-  "note": "响应编码自动识别（Discuz 的 GBK 页面也能按中文关键字判定）、支持导入浏览器 HAR 并自动把 formhash/csrf/token 等隐藏字段做成变量、新增「已签到也算成功」与登录态失效提示。"
+  "version": "1.7.1",
+  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.7.1/com.yl.signcenter.fpk",
+  "note": "自动清理磁盘：update 目录只保留当前版本和最新下载的安装包（中断的 .part 直接删），热更新成功后删除 .old 备份，info.log 超过 1MB 截断为最近 200KB。"
 }
