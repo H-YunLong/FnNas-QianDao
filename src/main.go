@@ -34,11 +34,12 @@ import (
 //go:embed web/index.html
 var webFS embed.FS
 
-const appVersion = "1.5.1"
+const appVersion = "1.6.0"
 const defaultPort = 18086
 const defaultUpdateSource = "https://github.com/H-YunLong/FnNas-QianDao"
 
 var builtinChangeLog = []map[string]string{
+	{"version": "1.6.0", "date": "2026-12-04", "items": "新增自动更新开关：在「关于」页设置检查间隔，到点自动检查更新源，有新版本就下载到 NAS 并自动热更新重启；正在跑签到任务时跳过本轮，上次检查结果与时间会显示在页面上"},
 	{"version": "1.5.1", "date": "2026-12-04", "items": "修复「一键安装提示成功但版本没变」：安装命令返回后核对磁盘上的程序版本，仍是旧版就自动改走热更新；已是新版但进程还是旧的，则自动重启切换；页面同步显示安装器的原始输出"},
 	{"version": "1.5.0", "date": "2026-12-04", "items": "新增「录制新建」：在自己浏览器里登录一次、点一次签到，把这次请求粘回应用就自动生成任务；任务新增「登录凭证 Cookie」字段，执行前自动带上，不用再手填登录步骤"},
 	{"version": "1.4.0", "date": "2026-12-04", "items": "新增热更新：下载完可直接替换程序文件并自动重启，不经过应用中心；只接受本仓库 Release 的包，替换前会校验应用标识、架构与版本，并用新二进制的 -version 自检，失败自动回滚"},
@@ -104,9 +105,13 @@ type Channel struct {
 }
 
 type Settings struct {
-	Channels     []Channel `json:"channels"`
-	LogLimit     int       `json:"logLimit"`
-	UpdateSource string    `json:"updateSource"`
+	Channels        []Channel `json:"channels"`
+	LogLimit        int       `json:"logLimit"`
+	UpdateSource    string    `json:"updateSource"`
+	AutoUpdate      bool      `json:"autoUpdate"`
+	AutoUpdateHours int       `json:"autoUpdateHours"`
+	AutoUpdateLast  string    `json:"autoUpdateLast"`
+	AutoUpdateNote  string    `json:"autoUpdateNote"`
 }
 
 type LogEntry struct {
@@ -953,6 +958,73 @@ func compareVersion(a, b string) int {
 	return 0
 }
 
+func resolveLatest(src string) (latest, dlURL, note string, err error) {
+	client := &http.Client{Timeout: 20 * time.Second}
+	lower := strings.ToLower(src)
+	switch {
+	case strings.HasSuffix(lower, ".json"):
+		resp, e := client.Get(src)
+		if e != nil {
+			return "", "", "", fmt.Errorf("读取 version.json 失败: %v", e)
+		}
+		defer resp.Body.Close()
+		var v struct {
+			Version string `json:"version"`
+			URL     string `json:"url"`
+			Note    string `json:"note"`
+		}
+		if e := json.NewDecoder(resp.Body).Decode(&v); e != nil {
+			return "", "", "", fmt.Errorf("version.json 格式不正确: %v", e)
+		}
+		return v.Version, v.URL, v.Note, nil
+	case strings.Contains(lower, "github.com"):
+		p := src
+		if i := strings.Index(lower, "github.com/"); i >= 0 {
+			p = src[i+len("github.com/"):]
+		}
+		segs := strings.Split(strings.Trim(p, "/"), "/")
+		if len(segs) < 2 || segs[1] == "" {
+			return "", "", "", fmt.Errorf("仓库地址格式应为 https://github.com/用户名/仓库名")
+		}
+		api := "https://api.github.com/repos/" + segs[0] + "/" + segs[1] + "/releases/latest"
+		req, _ := http.NewRequest(http.MethodGet, api, nil)
+		req.Header.Set("User-Agent", "signcenter")
+		req.Header.Set("Accept", "application/vnd.github+json")
+		resp, e := client.Do(req)
+		if e != nil {
+			return "", "", "", fmt.Errorf("访问 GitHub 失败: %v", e)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			return "", "", "", fmt.Errorf("GitHub 返回 HTTP %d（仓库需公开且已有 Release）", resp.StatusCode)
+		}
+		var rel struct {
+			TagName string `json:"tag_name"`
+			Body    string `json:"body"`
+			Assets  []struct {
+				Name string `json:"name"`
+				URL  string `json:"browser_download_url"`
+			} `json:"assets"`
+		}
+		if e := json.NewDecoder(resp.Body).Decode(&rel); e != nil {
+			return "", "", "", fmt.Errorf("解析 Release 失败: %v", e)
+		}
+		latest = strings.TrimPrefix(rel.TagName, "v")
+		note = rel.Body
+		for _, a := range rel.Assets {
+			if strings.HasSuffix(strings.ToLower(a.Name), ".fpk") {
+				dlURL = a.URL
+				break
+			}
+		}
+		if dlURL == "" && len(rel.Assets) > 0 {
+			dlURL = rel.Assets[0].URL
+		}
+		return latest, dlURL, note, nil
+	}
+	return "", "", "", fmt.Errorf("更新源格式不认识：请填 GitHub 仓库地址或 version.json 链接")
+}
+
 func updateCheckHandler(s *Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
@@ -962,77 +1034,9 @@ func updateCheckHandler(s *Store) http.HandlerFunc {
 			errJSON(w, 400, "请先填写更新源")
 			return
 		}
-		client := &http.Client{Timeout: 20 * time.Second}
-		lower := strings.ToLower(src)
-		var latest, dlURL, note string
-		switch {
-		case strings.HasSuffix(lower, ".json"):
-			resp, err := client.Get(src)
-			if err != nil {
-				errJSON(w, 502, "读取 version.json 失败: "+err.Error())
-				return
-			}
-			defer resp.Body.Close()
-			var v struct {
-				Version string `json:"version"`
-				URL     string `json:"url"`
-				Note    string `json:"note"`
-			}
-			if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
-				errJSON(w, 502, "version.json 格式不正确: "+err.Error())
-				return
-			}
-			latest, dlURL, note = v.Version, v.URL, v.Note
-		case strings.Contains(lower, "github.com"):
-			p := src
-			if i := strings.Index(lower, "github.com/"); i >= 0 {
-				p = src[i+len("github.com/"):]
-			}
-			p = strings.Trim(p, "/")
-			segs := strings.Split(p, "/")
-			if len(segs) < 2 || segs[1] == "" {
-				errJSON(w, 400, "仓库地址格式应为 https://github.com/用户名/仓库名")
-				return
-			}
-			api := "https://api.github.com/repos/" + segs[0] + "/" + segs[1] + "/releases/latest"
-			req, _ := http.NewRequest(http.MethodGet, api, nil)
-			req.Header.Set("User-Agent", "signcenter")
-			req.Header.Set("Accept", "application/vnd.github+json")
-			resp, err := client.Do(req)
-			if err != nil {
-				errJSON(w, 502, "访问 GitHub 失败: "+err.Error())
-				return
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != 200 {
-				errJSON(w, 502, fmt.Sprintf("GitHub 返回 HTTP %d（仓库需公开且已有 Release）", resp.StatusCode))
-				return
-			}
-			var rel struct {
-				TagName string `json:"tag_name"`
-				Body    string `json:"body"`
-				Assets  []struct {
-					Name string `json:"name"`
-					URL  string `json:"browser_download_url"`
-				} `json:"assets"`
-			}
-			if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-				errJSON(w, 502, "解析 Release 失败: "+err.Error())
-				return
-			}
-			latest = strings.TrimPrefix(rel.TagName, "v")
-			note = rel.Body
-			for _, a := range rel.Assets {
-				if strings.HasSuffix(strings.ToLower(a.Name), ".fpk") {
-					dlURL = a.URL
-					break
-				}
-			}
-			if dlURL == "" && len(rel.Assets) > 0 {
-				dlURL = rel.Assets[0].URL
-			}
-		default:
-			errJSON(w, 400, "更新源格式不认识：请填 GitHub 仓库地址或 version.json 链接")
+		latest, dlURL, note, err := resolveLatest(src)
+		if err != nil {
+			errJSON(w, 502, err.Error())
 			return
 		}
 		if latest == "" {
@@ -1486,6 +1490,100 @@ func scheduleSelfRestart(s *Store) {
 
 func isOfficialSource(src string) bool {
 	return strings.HasPrefix(src, "https://github.com/H-YunLong/FnNas-QianDao/")
+}
+
+// ---------------- 自动更新 ----------------
+
+func setAutoNote(s *Store, note string) {
+	s.mu.Lock()
+	s.state.Settings.AutoUpdateLast = time.Now().Format("2006-01-02 15:04")
+	s.state.Settings.AutoUpdateNote = note
+	s.saveLocked()
+	s.mu.Unlock()
+	log.Printf("自动更新: %s", note)
+}
+
+func runAutoUpdate(s *Store, src string) {
+	latest, dlURL, _, err := resolveLatest(src)
+	if err != nil {
+		setAutoNote(s, "检查失败："+err.Error())
+		return
+	}
+	if latest == "" {
+		setAutoNote(s, "更新源没有提供版本号")
+		return
+	}
+	if compareVersion(appVersion, latest) >= 0 {
+		setAutoNote(s, "已是最新 v"+appVersion)
+		return
+	}
+	if dlURL == "" {
+		setAutoNote(s, "v"+latest+" 没有可下载的安装包")
+		return
+	}
+	setJob(func(j *updateJob) {
+		j.Running = true
+		j.Stage = "downloading"
+		j.Version = latest
+		j.Source = dlURL
+		j.Message = "自动更新：正在下载 v" + latest
+		j.Error = ""
+	})
+	downloadUpdate(s, dlURL, latest)
+	job := jobSnapshot()
+	if job.Stage != "downloaded" {
+		setAutoNote(s, "下载 v"+latest+" 失败："+job.Error)
+		return
+	}
+	if !isOfficialSource(dlURL) {
+		setAutoNote(s, "v"+latest+" 不是本仓库来源，已下载到本地，但不自动安装")
+		return
+	}
+	ver, herr := hotUpdate(job.Path)
+	if herr != nil {
+		setAutoNote(s, "热更新到 v"+latest+" 失败："+herr.Error())
+		return
+	}
+	setJob(func(jj *updateJob) {
+		jj.Stage = "hotdone"
+		jj.Version = ver
+		jj.Message = "已自动热更新到 v" + ver + "，正在重启"
+		jj.Error = ""
+	})
+	setAutoNote(s, "已自动升级到 v"+ver+"，正在重启")
+	time.Sleep(300 * time.Millisecond)
+	scheduleSelfRestart(s)
+	time.Sleep(2 * time.Second)
+	os.Exit(0)
+}
+
+func autoUpdateLoop(s *Store) {
+	time.Sleep(2 * time.Minute)
+	tk := time.NewTicker(10 * time.Minute)
+	defer tk.Stop()
+	for range tk.C {
+		s.mu.Lock()
+		enabled := s.state.Settings.AutoUpdate
+		hours := s.state.Settings.AutoUpdateHours
+		src := strings.TrimSpace(s.state.Settings.UpdateSource)
+		last := s.state.Settings.AutoUpdateLast
+		busy := len(s.running) > 0
+		s.mu.Unlock()
+		if !enabled || src == "" || busy {
+			continue
+		}
+		if hours <= 0 {
+			hours = 6
+		}
+		if last != "" {
+			if t, e := time.ParseInLocation("2006-01-02 15:04", last, time.Local); e == nil {
+				if time.Since(t) < time.Duration(hours)*time.Hour {
+					continue
+				}
+			}
+		}
+		runAutoUpdate(s, src)
+	}
 }
 
 // ---------------- 录制导入 ----------------
@@ -2014,6 +2112,12 @@ func apiHandler(s *Store) http.Handler {
 		if req.LogLimit > 5000 {
 			req.LogLimit = 5000
 		}
+		if req.AutoUpdateHours <= 0 {
+			req.AutoUpdateHours = 6
+		}
+		if req.AutoUpdateHours > 168 {
+			req.AutoUpdateHours = 168
+		}
 		s.mu.Lock()
 		s.state.Settings = req
 		if len(s.state.Logs) > req.LogLimit {
@@ -2320,6 +2424,7 @@ func main() {
 	log.SetFlags(log.LstdFlags)
 	s := newStore(dataDir)
 	go s.scheduler()
+	go autoUpdateLoop(s)
 
 	root := http.NewServeMux()
 	root.Handle("/api/", apiHandler(s))

@@ -201,6 +201,12 @@ tr.detail td{background:var(--bg);font-family:ui-monospace,Menlo,Consolas,monosp
         </div>
       </div>
       <div id="updateResult" class="muted" style="margin-top:10px">尚未检查。填好更新源后点“检查更新”。</div>
+      <div class="grid" style="margin-top:12px">
+        <div style="max-width:180px"><label class="fl">自动更新</label><div class="switch" id="autoUpdate" onclick="toggleSwitch(this)"></div></div>
+        <div style="max-width:150px"><label class="fl">检查间隔（小时）</label><input id="autoUpdateHours" type="number" min="1" max="168" value="6"></div>
+        <div><label class="fl">上次自动检查</label><div class="muted" id="autoUpdateLast" style="line-height:1.7">—</div></div>
+      </div>
+      <div class="muted" style="margin-top:8px">打开后按间隔自动检查更新源：有新版本就下载到 NAS，并自动热更新、重启生效；正在执行签到任务时会跳过这一轮。改完点上面的“保存”。</div>
       <div id="updateProgress" style="margin-top:10px"></div>
     </div>
     <div class="card">
@@ -810,11 +816,17 @@ function renderAbout(){
     </div>`).join('') || '<div class="muted">暂无</div>';
   const us = (S.settings && S.settings.updateSource) || '';
   if(!$('updateSource').value) $('updateSource').value = us;
+  const st = S.settings || {};
+  $('autoUpdate').className = 'switch' + (st.autoUpdate ? ' on' : '');
+  if(!$('autoUpdateHours').value) $('autoUpdateHours').value = st.autoUpdateHours || 6;
+  $('autoUpdateLast').textContent = (st.autoUpdateLast ? '上次检查 ' + st.autoUpdateLast + '：' : '') + (st.autoUpdateNote || '尚未自动检查');
 }
 
 async function saveUpdateSource(){
   S.settings.updateSource = $('updateSource').value.trim();
-  try{ await api('/api/settings/save', S.settings); toast('更新源已保存'); await load(); }
+  S.settings.autoUpdate = $('autoUpdate').classList.contains('on');
+  S.settings.autoUpdateHours = +($('autoUpdateHours').value || 6);
+  try{ await api('/api/settings/save', S.settings); toast('更新设置已保存'); await load(); }
   catch(e){ toast('保存失败：' + e.message); }
 }
 

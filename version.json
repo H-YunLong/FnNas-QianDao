@@ -1,5 +1,5 @@
 {
-  "version": "1.5.1",
-  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.5.1/com.yl.signcenter.fpk",
-  "note": "修复「一键安装提示成功但版本没变」：安装命令返回后先核对磁盘上二进制的实际版本；若文件没被替换自动改走热更新，若已是新版但进程还是旧的则自动重启切换。"
+  "version": "1.6.0",
+  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.6.0/com.yl.signcenter.fpk",
+  "note": "新增自动更新开关：可设置检查间隔，自动检查更新源、下载到 NAS 并热更新重启；正在执行签到任务时会跳过本轮。"
 }
