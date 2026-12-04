@@ -34,11 +34,12 @@ import (
 //go:embed web/index.html
 var webFS embed.FS
 
-const appVersion = "1.5.0"
+const appVersion = "1.5.1"
 const defaultPort = 18086
 const defaultUpdateSource = "https://github.com/H-YunLong/FnNas-QianDao"
 
 var builtinChangeLog = []map[string]string{
+	{"version": "1.5.1", "date": "2026-12-04", "items": "修复「一键安装提示成功但版本没变」：安装命令返回后核对磁盘上的程序版本，仍是旧版就自动改走热更新；已是新版但进程还是旧的，则自动重启切换；页面同步显示安装器的原始输出"},
 	{"version": "1.5.0", "date": "2026-12-04", "items": "新增「录制新建」：在自己浏览器里登录一次、点一次签到，把这次请求粘回应用就自动生成任务；任务新增「登录凭证 Cookie」字段，执行前自动带上，不用再手填登录步骤"},
 	{"version": "1.4.0", "date": "2026-12-04", "items": "新增热更新：下载完可直接替换程序文件并自动重启，不经过应用中心；只接受本仓库 Release 的包，替换前会校验应用标识、架构与版本，并用新二进制的 -version 自检，失败自动回滚"},
 	{"version": "1.3.1", "date": "2026-12-04", "items": "修复自动安装提示“找不到 trim-cli”：应用启动时 PATH 很干净，现在会额外在 /usr/trim/bin 等固定目录里查找安装命令，并用绝对路径调用；手动命令也改为绝对路径"},
@@ -1215,6 +1216,34 @@ func manualInstallCommand(fp string) string {
 	return "sudo " + p + " install-fpk '" + fp + "'"
 }
 
+// diskAppVersion 直接运行安装目录里的二进制，读它自报的版本。
+// 用来判断「安装命令说成功了」之后文件到底换没换。
+func diskAppVersion() string {
+	dest := updateAppDest()
+	if dest == "" {
+		return ""
+	}
+	bin := "signcenter-amd64"
+	if runtime.GOARCH == "arm64" {
+		bin = "signcenter-arm64"
+	}
+	p := filepath.Join(dest, bin)
+	if !existsExec(p) {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, p, "-version").CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(string(out))
+	if i := strings.Index(s, "v"); i >= 0 {
+		return strings.TrimSpace(s[i+1:])
+	}
+	return ""
+}
+
 func tryInstall(fp string) (bool, string) {
 	var cands [][]string
 	seen := map[string]bool{}
@@ -2081,13 +2110,65 @@ func apiHandler(s *Store) http.Handler {
 		}
 		setJob(func(jj *updateJob) { jj.Stage = "installing"; jj.Message = "正在调用应用中心安装…"; jj.Error = "" })
 		fp := j.Path
+		want := j.Version
 		go func() {
 			ok, out := tryInstall(fp)
-			if ok {
-				setJob(func(jj *updateJob) { jj.Stage = "installed"; jj.Message = "安装命令执行成功，应用正在重启"; jj.Error = out })
-			} else {
+			if !ok {
 				setJob(func(jj *updateJob) { jj.Stage = "manual"; jj.Message = "自动安装未成功，请用下面的命令手动安装"; jj.Error = out })
+				return
 			}
+			// 关键字：安装命令退出码为 0 不代表文件真的换了，直接跑一遍磁盘上的二进制确认
+			setJob(func(jj *updateJob) { jj.Stage = "installcheck"; jj.Message = "安装命令执行成功，正在核对磁盘上的程序版本…"; jj.Error = out })
+			time.Sleep(3 * time.Second)
+			disk := diskAppVersion()
+			if disk == "" {
+				setJob(func(jj *updateJob) {
+					jj.Stage = "installed"
+					jj.Message = "安装命令执行成功，但读不到磁盘版本，正在重启试试"
+					jj.Error = out
+				})
+				scheduleSelfRestart(s)
+				time.Sleep(2 * time.Second)
+				os.Exit(0)
+				return
+			}
+			if disk == want || disk != appVersion {
+				// 磁盘已经是新版本，但当前进程还是旧的：自己完成重启，让新文件真正跑起来
+				setJob(func(jj *updateJob) {
+					jj.Stage = "installed"
+					jj.Message = "已安装 v" + disk + "，正在重启切换到新版本"
+					jj.Error = out
+				})
+				scheduleSelfRestart(s)
+				time.Sleep(2 * time.Second)
+				os.Exit(0)
+				return
+			}
+			// 磁盘还是旧版本：安装器没有替换文件（常见于未签名包被应用中心放过），改走热更新
+			setJob(func(jj *updateJob) {
+				jj.Stage = "installnoop"
+				jj.Message = "安装命令返回成功，但磁盘上仍是 v" + disk + "，已自动改用热更新…"
+				jj.Error = out
+			})
+			ver, herr := hotUpdate(fp)
+			if herr != nil {
+				setJob(func(jj *updateJob) {
+					jj.Stage = "manual"
+					jj.Message = "自动安装未生效，热更新也失败"
+					jj.Error = strings.TrimSpace(out + "\n热更新: " + herr.Error())
+				})
+				return
+			}
+			setJob(func(jj *updateJob) {
+				jj.Stage = "hotdone"
+				jj.Message = "已热更新到 v" + ver + "，正在重启"
+				jj.Version = ver
+				jj.Error = ""
+			})
+			time.Sleep(300 * time.Millisecond)
+			scheduleSelfRestart(s)
+			time.Sleep(2 * time.Second)
+			os.Exit(0)
 		}()
 		writeJSON(w, 200, map[string]interface{}{"ok": true, "started": true})
 	})
@@ -2283,3 +2364,4 @@ func main() {
 	}
 	_ = srv.Close()
 }
+

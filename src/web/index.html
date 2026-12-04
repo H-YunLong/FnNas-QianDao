@@ -889,6 +889,14 @@ function pollUpdate(){
       box.innerHTML = '<span class="muted">正在安装，请稍候…应用会自动重启</span>';
       pollUpdate(); return;
     }
+    if(job.stage === 'installcheck'){
+      box.innerHTML = '<span class="muted">安装命令已执行，正在核对磁盘上的程序版本…</span>';
+      pollUpdate(); return;
+    }
+    if(job.stage === 'installnoop'){
+      box.innerHTML = '<span class="pill bad">安装未生效</span><div class="muted" style="margin-top:6px">' + esc(job.message || '') + '</div>';
+      pollUpdate(); return;
+    }
     if(job.stage === 'hotchecking'){
       box.innerHTML = '<span class="muted">正在校验安装包并替换程序文件…</span>';
       pollUpdate(); return;
