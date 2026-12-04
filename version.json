@@ -1,5 +1,5 @@
 {
-  "version": "1.6.0",
-  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.6.0/com.yl.signcenter.fpk",
-  "note": "新增自动更新开关：可设置检查间隔，自动检查更新源、下载到 NAS 并热更新重启；正在执行签到任务时会跳过本轮。"
+  "version": "1.6.1",
+  "url": "https://github.com/H-YunLong/FnNas-QianDao/releases/download/v1.6.1/com.yl.signcenter.fpk",
+  "note": "录制新建增加登录 Cookie 输入框与 Discuz 签到模板（签到页取 formhash 再提交），解决 52pojie 这类论坛 HttpOnly 登录态导致任务不生效的问题。"
 }

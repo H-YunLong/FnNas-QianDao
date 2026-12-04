@@ -34,11 +34,12 @@ import (
 //go:embed web/index.html
 var webFS embed.FS
 
-const appVersion = "1.6.0"
+const appVersion = "1.6.1"
 const defaultPort = 18086
 const defaultUpdateSource = "https://github.com/H-YunLong/FnNas-QianDao"
 
 var builtinChangeLog = []map[string]string{
+	{"version": "1.6.1", "date": "2026-12-04", "items": "录制新建增加「登录 Cookie」输入框和 Discuz 签到模板（签到页取 formhash 再提交），解决 52pojie 这类论坛登录态是 HttpOnly、脚本读不到 Cookie 导致创建的任务不生效的问题"},
 	{"version": "1.6.0", "date": "2026-12-04", "items": "新增自动更新开关：在「关于」页设置检查间隔，到点自动检查更新源，有新版本就下载到 NAS 并自动热更新重启；正在跑签到任务时跳过本轮，上次检查结果与时间会显示在页面上"},
 	{"version": "1.5.1", "date": "2026-12-04", "items": "修复「一键安装提示成功但版本没变」：安装命令返回后核对磁盘上的程序版本，仍是旧版就自动改走热更新；已是新版但进程还是旧的，则自动重启切换；页面同步显示安装器的原始输出"},
 	{"version": "1.5.0", "date": "2026-12-04", "items": "新增「录制新建」：在自己浏览器里登录一次、点一次签到，把这次请求粘回应用就自动生成任务；任务新增「登录凭证 Cookie」字段，执行前自动带上，不用再手填登录步骤"},

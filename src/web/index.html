@@ -252,13 +252,19 @@ tr.detail td{background:var(--bg);font-family:ui-monospace,Menlo,Consolas,monosp
         4. 把结果粘贴到下面的框，点「生成任务」，剩下的定时和通知按需改。
       </div>
       <div style="margin-top:14px">
+        <label class="fl">登录 Cookie（可选。有些站点的登录态是 HttpOnly，脚本读不到，只能从这里补）</label>
+        <textarea id="rec-cookie" placeholder="htVC_2132_auth=...; htVC_2132_saltkey=..." style="height:56px;font-size:12px"></textarea>
+      </div>
+      <div style="margin-top:14px">
         <label class="fl">粘贴录制结果（也支持浏览器「复制为 cURL」的整条命令）</label>
         <textarea id="rec-raw" placeholder="粘贴 JSON 录制结果，或 curl 'https://...' -H '...' 整条命令"></textarea>
       </div>
       <div class="row" style="margin-top:10px">
         <button class="btn primary" onclick="makeDraft()">生成任务</button>
+        <button class="btn" onclick="discuzTemplate()">用 Discuz 签到模板</button>
         <span class="muted" id="rec-msg"></span>
       </div>
+      <div class="muted" style="margin-top:8px;line-height:1.9">Discuz 模板适合 52pojie、精易这类论坛：它会自动取「签到页 → 提取 formhash → 提交签到」两步，站点域名取上面填的网址，Cookie 用这一栏的。</div>
       <div class="muted" style="margin-top:10px;line-height:1.9">签到按钮如果是页面里的小程序组件、或请求带动态签名，录制结果可能回放不了。遇到这种情况就用下方的 cURL 方式，或回到手工新建里微调预期关键字。</div>
     </div>
   </div>
@@ -571,6 +577,8 @@ async function makeDraft(){
   $('rec-msg').textContent = '解析中…';
   try{
     const j = await api('/api/record/draft', {raw});
+    const ck = $('rec-cookie').value.trim();
+    if(ck) j.task.cookieSeed = ck;
     $('rec-msg').textContent = j.note || '已生成';
     closeRec();
     openEditor(j.task);
@@ -578,6 +586,35 @@ async function makeDraft(){
   }catch(e){
     $('rec-msg').textContent = '失败：' + e.message;
   }
+}
+
+/* Discuz 论坛（du su_paulsign 签到插件）模板：签到页取 formhash → POST 提交 */
+function discuzTemplate(){
+  let raw = $('rec-url').value.trim();
+  if(!raw){ toast('先在登录页网址里填站点地址，如 https://www.52pojie.cn'); return; }
+  if(!/^https?:\/\//.test(raw)) raw = 'https://' + raw;
+  let origin = '';
+  try{ origin = new URL(raw).origin; }catch(e){ toast('网址格式不对'); return; }
+  const cookie = $('rec-cookie').value.trim();
+  const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36';
+  const signPage = origin + '/plugin.php?id=dsu_paulsign:sign';
+  const postURL = origin + '/plugin.php?id=dsu_paulsign:sign&operation=qiandao&infloat=1&inajax=1';
+  const t = {
+    id:'', name: origin.replace(/^https?:\/\//,'').replace(/\/.*$/,'') + ' 签到', site: origin.replace(/^https?:\/\//,''), enabled:true, retry:1, notifyOn:'always',
+    cookieSeed: cookie,
+    schedule:{mode:'daily', time:'08:10', interval:24, cron:'10 8 * * *', jitter:120},
+    steps:[
+      {name:'打开签到页取 formhash', method:'GET', url:signPage, headers:'User-Agent: ' + ua, body:'', timeout:20,
+       expectStatus:'', mustContain:'', mustNotContain:'', extractName:'formhash', extractRegex:'formhash=([0-9a-zA-Z]+)', globalVar:false, cookieVar:''},
+      {name:'提交签到', method:'POST', url:postURL,
+       headers:'Content-Type: application/x-www-form-urlencoded; charset=UTF-8\nX-Requested-With: XMLHttpRequest\nReferer: ' + signPage + '\nUser-Agent: ' + ua,
+       body:'formhash=${formhash}&qdxq=kx&qdmode=3&todaysay=&fastreply=0', timeout:20,
+       expectStatus:'200', mustContain:'', mustNotContain:'', extractName:'', extractRegex:'', globalVar:false, cookieVar:''}
+    ]
+  };
+  closeRec();
+  openEditor(t);
+  toast(cookie ? '已生成 Discuz 签到任务' : '已生成任务，但没填 Cookie，任务不会带上登录态');
 }
 function toggleSwitch(el){ el.classList.toggle('on'); }
 function modeChanged(){
